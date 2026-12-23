@@ -25,7 +25,7 @@ def create_focus_tools(store: 'TaskStore', user_id: str):
             return _to_json({"task": None, "reason": "当前没有待办任务，可以休息或规划新目标。"})
 
         prefs = _read_preferences(store, user_id)
-        context = build_user_context(all_open, **prefs)
+        context = build_user_context(all_open, store=store, user_id=user_id, **prefs)
         ranked = ranked_tasks(all_open, context)
         best = ranked[0]
 

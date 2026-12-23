@@ -1,6 +1,16 @@
 """Test auth module — password hashing, verification, token generation."""
 
-from momentum_agent.auth import hash_password, verify_password, generate_token, utcnow
+import hashlib
+import os
+
+from momentum_agent.auth import (
+    PBKDF2_ITERATIONS,
+    dummy_verify_password,
+    generate_token,
+    hash_password,
+    utcnow,
+    verify_password,
+)
 
 
 class TestHashPassword:
@@ -8,11 +18,13 @@ class TestHashPassword:
         password = "my_secret_password"
         hashed = hash_password(password)
 
-        assert hashed.startswith("pbkdf2:")
-        parts = hashed.split(":")
-        assert len(parts) == 3
-        assert len(parts[1]) == 64  # 32 bytes = 64 hex chars
+        assert hashed.startswith(f"pbkdf2_sha256${PBKDF2_ITERATIONS}$")
+        parts = hashed.split("$")
+        assert len(parts) == 4
+        assert parts[0] == "pbkdf2_sha256"
+        assert parts[1] == "600000"
         assert len(parts[2]) == 64  # 32 bytes = 64 hex chars
+        assert len(parts[3]) == 64  # 32 bytes = 64 hex chars
 
     def test_hash_password_different_salts(self) -> None:
         password = "same_password"
@@ -53,8 +65,22 @@ class TestVerifyPassword:
         password = "test123"
         hashed = hash_password(password)
         # Tamper with the key part
-        tampered = hashed.rsplit(":", 1)[0] + ":ab" + "0" * 62
+        tampered = hashed.rsplit("$", 1)[0] + "$ab" + "0" * 62
         assert verify_password(password, tampered) is False
+
+    def test_verify_legacy_200k_format_is_fully_backwards_compatible(self) -> None:
+        password = "legacy-password"
+        salt = os.urandom(32)
+        key = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, 200_000)
+        legacy = f"pbkdf2:{salt.hex()}:{key.hex()}"
+        assert verify_password(password, legacy) is True
+        assert verify_password("wrong", legacy) is False
+
+    def test_verify_malformed_new_format_and_dummy_hash(self) -> None:
+        assert verify_password("x", "pbkdf2_sha256$abc$00$00") is False
+        assert verify_password("x", "pbkdf2_sha256$600000$zz$zz") is False
+        assert verify_password("x", "pbkdf2_sha256$600000$00$00") is False
+        assert dummy_verify_password("x") is False
 
 
 class TestGenerateToken:

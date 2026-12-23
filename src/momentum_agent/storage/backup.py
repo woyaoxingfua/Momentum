@@ -340,6 +340,7 @@ def _lock_mysql_user_domain(store: Any, conn: Any, user_id: str) -> None:
     _execute(store, conn, "SELECT id FROM tasks WHERE user_id = ? FOR UPDATE", (user_id,), "mysql").fetchall()
     _execute(store, conn, "SELECT id FROM task_relations WHERE user_id = ? FOR UPDATE", (user_id,), "mysql").fetchall()
     _execute(store, conn, "SELECT user_id FROM user_memory WHERE user_id = ? FOR UPDATE", (user_id,), "mysql").fetchall()
+    _execute(store, conn, "SELECT id FROM pending_approvals WHERE user_id = ? FOR UPDATE", (user_id,), "mysql").fetchall()
 
 
 def _count(store: Any, conn: Any, table: str, where: str, params: tuple[Any, ...], dialect: str) -> int:
@@ -475,7 +476,8 @@ def _run_import(store: Any, data: object, user_id: str, dialect: str, *, v2_only
             own_tasks = _count(store, conn, "tasks", "user_id = ?", (user_id,), dialect)
             own_relations = _count(store, conn, "task_relations", "user_id = ?", (user_id,), dialect)
             own_memory = _count(store, conn, "user_memory", "user_id = ?", (user_id,), dialect)
-            if own_tasks or own_relations or own_memory:
+            own_pending = _count(store, conn, "pending_approvals", "user_id = ?", (user_id,), dialect)
+            if own_tasks or own_relations or own_memory or own_pending:
                 raise BackupNotEmptyError("当前认证用户的数据域非空；v2 恢复仅允许写入空数据域。")
             result = _write_v2(store, conn, backup, user_id, dialect)
             return "2.0", result

@@ -64,6 +64,26 @@ function bindProviderUI() {
   }
 }
 
+export function replaceModelOptions(select, models, errorMessage) {
+  const options = [];
+  if (errorMessage !== undefined && errorMessage !== null) {
+    const option = document.createElement("option");
+    option.value = "";
+    option.textContent = String(errorMessage);
+    options.push(option);
+  } else {
+    for (const model of Array.isArray(models) ? models : []) {
+      const option = document.createElement("option");
+      const value = String(model);
+      option.value = value;
+      option.textContent = value;
+      options.push(option);
+    }
+  }
+  select.replaceChildren(...options);
+  return options;
+}
+
 async function refreshOllamaModels(prefix) {
   const btn = document.getElementById(`${prefix}RefreshModels`);
   const select = document.getElementById(`${prefix}ModelSelect`);
@@ -73,11 +93,12 @@ async function refreshOllamaModels(prefix) {
   try {
     const data = await requestJson("/api/provider/models");
     if (data.error) throw new Error(data.error);
-    select.innerHTML = data.models.map((m) => `<option value="${m}">${m}</option>`).join("");
-    select.style.display = data.models.length ? "block" : "none";
-    if (data.models.length) select.value = data.models[0];
+    const models = Array.isArray(data.models) ? data.models : [];
+    replaceModelOptions(select, models);
+    select.style.display = models.length ? "block" : "none";
+    if (models.length) select.value = String(models[0]);
   } catch (e) {
-    select.innerHTML = `<option>${e.message}</option>`;
+    replaceModelOptions(select, [], e && e.message ? e.message : "加载失败");
     select.style.display = "block";
   } finally {
     btn.textContent = original;

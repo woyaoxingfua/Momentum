@@ -1,4 +1,4 @@
-const CACHE_NAME = "momentum-v9";
+const CACHE_NAME = "momentum-v10";
 
 const PRECACHE_ASSETS = [
   "/",

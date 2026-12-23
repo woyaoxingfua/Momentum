@@ -1,6 +1,9 @@
 """MySQL 存储后端 — 支持多用户部署。"""
 from __future__ import annotations
 
+import json
+import queue
+import threading
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Any, Generator
@@ -15,6 +18,8 @@ from .sqlite import (
     encode_dt,
     row_to_task,
     row_to_task_relation,
+    pending_row_to_dict,
+    pending_dedupe_key,
     utcnow,
     _coerce_priority,
     _deserialize_tags,
@@ -25,6 +30,8 @@ from .sqlite import (
 log = get_logger("storage.mysql")
 
 __all__ = ["MySQLTaskStore"]
+
+MYSQL_POOL_SIZE = 8
 
 
 class _DoneLedgerDuplicate(Exception):
@@ -123,6 +130,21 @@ CREATE TABLE IF NOT EXISTS task_done_occurrences (
     created_at VARCHAR(64) NOT NULL,
     UNIQUE KEY uk_done_occurrence (user_id, source_task_id, source_done_event_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS pending_approvals (
+    user_id VARCHAR(64) NOT NULL,
+    id VARCHAR(64) NOT NULL,
+    tool VARCHAR(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
+    arguments TEXT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
+    summary TEXT NOT NULL,
+    status VARCHAR(16) NOT NULL DEFAULT 'pending',
+    created_at VARCHAR(64) NOT NULL,
+    consumed_at VARCHAR(64) NULL,
+    dedupe_key CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NULL,
+    PRIMARY KEY (user_id, id),
+    UNIQUE KEY uk_pending_approvals_dedupe (user_id, dedupe_key),
+    INDEX idx_pending_approvals_status (user_id, status)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 """
 
 
@@ -179,6 +201,8 @@ class MySQLTaskStore:
         self.user = self._connect_kwargs["user"]
         self.password = self._connect_kwargs["password"]
         self.database = self._connect_kwargs["database"]
+        self._pool: queue.Queue = queue.Queue(maxsize=MYSQL_POOL_SIZE)
+        self._pool_slots = threading.BoundedSemaphore(MYSQL_POOL_SIZE)
         self._init_schema()
         log.info("mysql store opened: %s@%s/%s", self.user, self.host, self.database)
 
@@ -193,14 +217,18 @@ class MySQLTaskStore:
             self._ensure_default_user(conn)
         MySQLTaskStore._schema_initialized.add(key)
 
-    @contextmanager
-    def _connect(self) -> Generator[Any, None, None]:
+    def _new_connection(self) -> Any:
         import pymysql
 
         connect_kwargs = dict(self._connect_kwargs)
         cursorclass_name = connect_kwargs.pop("cursorclass")
         connect_kwargs["cursorclass"] = _import_cursor_class(cursorclass_name)
-        conn = pymysql.connect(**connect_kwargs)
+        return pymysql.connect(**connect_kwargs)
+
+    @contextmanager
+    def _connect_unpooled(self) -> Generator[Any, None, None]:
+        """一次性连接：用于依赖连接关闭来释放会话级 GET_LOCK 的操作，以及旧测试桩。"""
+        conn = self._new_connection()
         try:
             yield conn
             conn.commit()
@@ -210,6 +238,99 @@ class MySQLTaskStore:
             raise
         finally:
             conn.close()
+
+    def _pool_handles(self) -> tuple[queue.Queue, threading.BoundedSemaphore] | tuple[None, None]:
+        pool = getattr(self, "_pool", None)
+        if pool is not None:
+            slots = getattr(self, "_pool_slots", None)
+            if slots is None:
+                slots = threading.BoundedSemaphore(MYSQL_POOL_SIZE)
+                self._pool_slots = slots
+            return pool, slots
+        if not hasattr(self, "_connect_kwargs"):
+            return None, None
+        pool = queue.Queue(maxsize=MYSQL_POOL_SIZE)
+        slots = threading.BoundedSemaphore(MYSQL_POOL_SIZE)
+        self._pool = pool
+        self._pool_slots = slots
+        return pool, slots
+
+    def _borrow_connection(self, pool: queue.Queue) -> Any:
+        while True:
+            try:
+                conn = pool.get_nowait()
+            except queue.Empty:
+                break
+            try:
+                conn.ping(reconnect=True)
+                return conn
+            except Exception:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+        conn = self._new_connection()
+        try:
+            conn.ping(reconnect=True)
+        except Exception:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            raise
+        return conn
+
+    @contextmanager
+    def _connect(self) -> Generator[Any, None, None]:
+        """借出连接池中的连接（借出前 ping(reconnect=True)）；失败时丢弃连接，避免污染池。"""
+        pool, slots = self._pool_handles()
+        if pool is None or slots is None:
+            with self._connect_unpooled() as conn:
+                yield conn
+            return
+        if not slots.acquire(timeout=30):
+            raise TimeoutError("timed out waiting for MySQL connection pool slot")
+        conn = None
+        try:
+            conn = self._borrow_connection(pool)
+            yield conn
+            conn.commit()
+        except Exception as e:
+            log.error("database error: %s", e)
+            if conn is not None:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                conn = None
+            raise
+        except BaseException:
+            if conn is not None:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                conn = None
+            raise
+        else:
+            if conn is not None:
+                try:
+                    pool.put_nowait(conn)
+                except queue.Full:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+        finally:
+            slots.release()
 
     def _cursor(self, conn: Any) -> Any:
         return conn.cursor()
@@ -231,7 +352,7 @@ class MySQLTaskStore:
                 "INSERT INTO users (id, display_name, password_hash, created_at) VALUES (%s, %s, %s, %s)",
                 (DEFAULT_USER, "默认用户", hash_password("momentum"), encode_dt(utcnow())),
             )
-            log.info("created default user (password: momentum)")
+            log.info("created default user %r with bootstrap password; change it on first login", DEFAULT_USER)
 
     def _migrate(self, conn: Any) -> None:
         from ..auth import hash_password
@@ -244,7 +365,7 @@ class MySQLTaskStore:
         cur.execute(
             """
             SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS
-            WHERE TABLE_NAME = 'users' AND COLUMN_NAME = 'password_hash'
+            WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'users' AND COLUMN_NAME = 'password_hash'
             """
         )
         if not cur.fetchone():
@@ -260,7 +381,8 @@ class MySQLTaskStore:
         cur.execute(
             """
             SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS
-            WHERE TABLE_NAME = 'tasks' AND COLUMN_NAME IN ('recurrence', 'user_id', 'tags')
+            WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'tasks'
+              AND COLUMN_NAME IN ('recurrence', 'user_id', 'tags')
             """
         )
         existing_cols = {row["COLUMN_NAME"] for row in cur.fetchall()}
@@ -278,7 +400,7 @@ class MySQLTaskStore:
         cur.execute(
             """
             SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS
-            WHERE TABLE_NAME = 'sessions' AND COLUMN_NAME = 'expires_at'
+            WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'sessions' AND COLUMN_NAME = 'expires_at'
             """
         )
         if not cur.fetchone():
@@ -305,19 +427,41 @@ class MySQLTaskStore:
             )
 
     def login_user(self, user_id: str, password: str) -> str | None:
-        from ..auth import generate_token, utcnow as auth_now, verify_password
+        from ..auth import (
+            PBKDF2_ITERATIONS,
+            dummy_verify_password,
+            generate_token,
+            hash_password,
+            hash_token,
+            utcnow as auth_now,
+            verify_password,
+        )
 
         with self._connect() as conn:
             cur = self._execute(conn, "SELECT password_hash FROM users WHERE id = %s", (user_id,))
             row = cur.fetchone()
             if not row:
+                dummy_verify_password(password)
                 log_security_event("login_failed", user_id, "用户不存在")
                 return None
             if not verify_password(password, row["password_hash"]):
                 log_security_event("login_failed", user_id, "密码错误")
                 return None
+            if not str(row["password_hash"]).startswith(
+                f"pbkdf2_sha256${PBKDF2_ITERATIONS}$"
+            ):
+                self._execute(
+                    conn,
+                    "UPDATE users SET password_hash = %s WHERE id = %s",
+                    (hash_password(password), user_id),
+                )
             token = generate_token()
             now = auth_now()
+            self._execute(
+                conn,
+                "DELETE FROM sessions WHERE expires_at IS NULL OR expires_at < %s",
+                (encode_dt(now),),
+            )
             self._execute(
                 conn,
                 """
@@ -328,31 +472,36 @@ class MySQLTaskStore:
                     created_at = VALUES(created_at),
                     expires_at = VALUES(expires_at)
                 """,
-                (token, user_id, encode_dt(now), encode_dt(now + SESSION_LIFETIME)),
+                (hash_token(token), user_id, encode_dt(now), encode_dt(now + SESSION_LIFETIME)),
             )
         log.info("login user=%r", user_id)
         return token
 
     def validate_session(self, token: str) -> str | None:
-        from ..auth import utcnow as auth_now
+        from ..auth import hash_token, utcnow as auth_now
+        if not isinstance(token, str) or not token:
+            return None
+        token_hash = hash_token(token)
+        now = auth_now()
 
         with self._connect() as conn:
-            cur = self._execute(conn, "SELECT user_id, expires_at FROM sessions WHERE token = %s", (token,))
+            cur = self._execute(conn, "SELECT user_id, expires_at FROM sessions WHERE token = %s", (token_hash,))
             row = cur.fetchone()
             if not row:
                 return None
             expires = decode_dt(row["expires_at"])
-            if expires and expires < auth_now():
-                self._execute(conn, "DELETE FROM sessions WHERE token = %s", (token,))
+            if expires is None or expires < now:
+                self._execute(conn, "DELETE FROM sessions WHERE token = %s", (token_hash,))
                 return None
             return row["user_id"]
 
     def logout_user(self, token: str | None) -> None:
-        if not token:
+        from ..auth import hash_token
+        if not token or not isinstance(token, str):
             return
-        log.info("logout token=...%s", token[-8:])
+        log.info("logout session revoked")
         with self._connect() as conn:
-            self._execute(conn, "DELETE FROM sessions WHERE token = %s", (token,))
+            self._execute(conn, "DELETE FROM sessions WHERE token = %s", (hash_token(token),))
 
     def change_password(self, user_id: str, old_password: str, new_password: str) -> bool:
         from ..auth import verify_password, hash_password
@@ -1726,6 +1875,149 @@ class MySQLTaskStore:
             rows = cur.fetchall()
         return {row["key"]: row["value"] for row in rows}
 
+    def set_memory_if_unchanged(
+        self, key: str, expected_old: str | None, value: str, user_id: str = DEFAULT_USER
+    ) -> bool:
+        """仅当当前值与 expected_old 一致时写入；expected_old=None 表示仅新建。"""
+        now = encode_dt(utcnow())
+        with self._connect() as conn:
+            if expected_old is None:
+                try:
+                    self._execute(
+                        conn,
+                        "INSERT INTO user_memory (user_id, `key`, value, updated_at) "
+                        "VALUES (%s, %s, %s, %s)",
+                        (user_id, key, value, now),
+                    )
+                    return True
+                except Exception as exc:
+                    try:
+                        import pymysql
+                        if isinstance(exc, pymysql.err.IntegrityError):
+                            return False
+                    except ImportError:
+                        pass
+                    raise
+            cur = self._execute(
+                conn,
+                "UPDATE user_memory SET value = %s, updated_at = %s "
+                "WHERE user_id = %s AND `key` = %s AND value = %s",
+                (value, now, user_id, key, expected_old),
+            )
+            return cur.rowcount == 1
+
+    # ── approvals ─────────────────────────────────────────────────
+
+    def list_pending_approvals(self, user_id: str = DEFAULT_USER) -> list[dict]:
+        with self._connect() as conn:
+            cur = self._execute(
+                conn,
+                "SELECT id, tool, arguments, summary, created_at FROM pending_approvals "
+                "WHERE user_id = %s AND status = 'pending' ORDER BY created_at, id",
+                (user_id,),
+            )
+            rows = cur.fetchall()
+        return [pending_row_to_dict(row) for row in rows]
+
+    def create_pending_approval(self, user_id: str, approval: dict) -> dict:
+        approval_id = str(approval.get("id") or "")
+        tool = str(approval.get("tool") or "")
+        arguments = approval.get("arguments")
+        if not isinstance(arguments, dict):
+            arguments = {}
+        arguments_json = json.dumps(arguments, ensure_ascii=False, sort_keys=True)
+        dedupe_key = pending_dedupe_key(tool, arguments_json)
+        summary = str(approval.get("summary") or "")
+        created_at = str(approval.get("created_at") or encode_dt(utcnow()))
+        with self._connect() as conn:
+            cur = self._execute(
+                conn,
+                "SELECT id, tool, arguments, summary, created_at FROM pending_approvals "
+                "WHERE user_id = %s AND id = %s",
+                (user_id, approval_id),
+            )
+            existing = cur.fetchone()
+            if existing is None:
+                cur = self._execute(
+                    conn,
+                    "SELECT id, tool, arguments, summary, created_at FROM pending_approvals "
+                    "WHERE user_id = %s AND status = 'pending' AND dedupe_key = %s "
+                    "ORDER BY created_at, id LIMIT 1",
+                    (user_id, dedupe_key),
+                )
+                existing = cur.fetchone()
+            if existing is None:
+                cur = self._execute(
+                    conn,
+                    "SELECT id, tool, arguments, summary, created_at FROM pending_approvals "
+                    "WHERE user_id = %s AND status = 'pending' AND tool = %s AND arguments = %s "
+                    "ORDER BY created_at, id LIMIT 1",
+                    (user_id, tool, arguments_json),
+                )
+                existing = cur.fetchone()
+            if existing is not None:
+                return pending_row_to_dict(existing)
+            try:
+                self._execute(
+                    conn,
+                    "INSERT INTO pending_approvals "
+                    "(user_id, id, tool, arguments, summary, status, created_at, dedupe_key) "
+                    "VALUES (%s, %s, %s, %s, %s, 'pending', %s, %s)",
+                    (
+                        user_id,
+                        approval_id,
+                        tool,
+                        arguments_json,
+                        summary,
+                        created_at,
+                        dedupe_key,
+                    ),
+                )
+            except Exception:
+                try:
+                    cur = self._execute(
+                        conn,
+                        "SELECT id, tool, arguments, summary, created_at FROM pending_approvals "
+                        "WHERE user_id = %s AND (id = %s OR "
+                        "(status = 'pending' AND dedupe_key = %s)) "
+                        "ORDER BY (id = %s) DESC, created_at, id LIMIT 1 FOR UPDATE",
+                        (user_id, approval_id, dedupe_key, approval_id),
+                    )
+                    row = cur.fetchone()
+                except Exception:
+                    row = None
+                if row is not None:
+                    return pending_row_to_dict(row)
+                raise
+        return {
+            "id": approval_id,
+            "tool": tool,
+            "arguments": arguments,
+            "summary": summary,
+            "created_at": created_at,
+        }
+
+    def consume_pending_approval(self, user_id: str, approval_id: str) -> dict | None:
+        """原子消费一条待确认操作：只有把 pending 改成 consumed 的那次调用成功。"""
+        approval_id = str(approval_id)
+        with self._connect() as conn:
+            cur = self._execute(
+                conn,
+                "UPDATE pending_approvals SET status = 'consumed', consumed_at = %s, dedupe_key = NULL "
+                "WHERE user_id = %s AND id = %s AND status = 'pending'",
+                (encode_dt(utcnow()), user_id, approval_id),
+            )
+            if cur.rowcount != 1:
+                return None
+            cur = self._execute(
+                conn,
+                "SELECT id, tool, arguments, summary, created_at FROM pending_approvals "
+                "WHERE user_id = %s AND id = %s",
+                (user_id, approval_id),
+            )
+            row = cur.fetchone()
+            return pending_row_to_dict(row) if row is not None else None
+
     # ── search ───────────────────────────────────────────────────────
 
     def search_tasks(
@@ -1882,7 +2174,8 @@ class MySQLTaskStore:
                 "session_id": session_id,
             }
         payload_json = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
-        with self._connect() as conn:
+        # GET_LOCK 是连接级的，依赖连接关闭释放；这条路径使用一次性连接而不是池化连接。
+        with self._connect_unpooled() as conn:
             if session_id and actual_seconds is not None:
                 # The advisory key is scoped to this user and session. The lock
                 # is connection-owned and released when _connect closes.

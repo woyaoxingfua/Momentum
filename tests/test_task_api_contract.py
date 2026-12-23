@@ -251,5 +251,5 @@ def test_import_eof_truncated_json_returns_400_without_database_writes(task_api)
     response_headers, response_body = raw_response.split(b"\r\n\r\n", 1)
     status_line = response_headers.split(b"\r\n", 1)[0]
     assert int(status_line.split()[1]) == HTTPStatus.BAD_REQUEST
-    assert json.loads(response_body.decode("utf-8")) == {"error": "请提供 JSON 数据。"}
+    assert json.loads(response_body.decode("utf-8")) == {"error": "请求体不是合法的 JSON。"}
     assert database_snapshot() == before

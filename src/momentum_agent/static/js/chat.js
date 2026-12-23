@@ -74,6 +74,27 @@ export async function loadChatHistory() {
   return turns;
 }
 
+// 桌面端与移动端聊天日志同步：只克隆已有 DOM 节点，绝不做 innerHTML 字符串拷贝。
+export function syncChatLog(targetLog, sourceLog) {
+  if (!targetLog || !sourceLog) return;
+  const sourceChildren = sourceLog.childNodes && sourceLog.childNodes.length
+    ? Array.from(sourceLog.childNodes)
+    : Array.from(sourceLog.children || []);
+  const copies = sourceChildren.map((node) =>
+    node && typeof node.cloneNode === "function" ? node.cloneNode(true) : node
+  );
+  if (typeof targetLog.replaceChildren === "function") {
+    targetLog.replaceChildren(...copies);
+  } else {
+    targetLog.textContent = "";
+    for (const node of copies) {
+      if (typeof targetLog.appendChild === "function") targetLog.appendChild(node);
+      else if (typeof targetLog.append === "function") targetLog.append(node);
+    }
+  }
+  targetLog.scrollTop = targetLog.scrollHeight;
+}
+
 export function setAfterChat(fn) {
   onAfterChat = fn;
 }
@@ -247,12 +268,17 @@ function addMessage(role, text) {
   return item;
 }
 
-// 创建工具指示器元素
-function createToolIndicator(toolName) {
-  const label = TOOL_LABELS[toolName] || toolName;
+// 创建工具指示器元素（工具名一律当纯文本，不能拼进 HTML）
+export function createToolIndicator(toolName) {
+  const label = TOOL_LABELS[toolName] || String(toolName ?? "");
   const indicator = document.createElement("div");
   indicator.className = "tool-indicator";
-  indicator.innerHTML = `<span class="tool-spinner"></span> ${label}…`;
+  const spinner = document.createElement("span");
+  spinner.className = "tool-spinner";
+  const labelNode = document.createElement("span");
+  labelNode.className = "tool-label";
+  labelNode.textContent = ` ${label}…`;
+  indicator.append(spinner, labelNode);
   return indicator;
 }
 
@@ -269,8 +295,7 @@ async function handleStreamResponse(response, agentItem) {
 
   function syncMobile() {
     if (isMobile && mobileLog && chatLog) {
-      mobileLog.innerHTML = chatLog.innerHTML;
-      mobileLog.scrollTop = mobileLog.scrollHeight;
+      syncChatLog(mobileLog, chatLog);
     }
   }
 
@@ -436,8 +461,7 @@ export async function sendToAgent(message) {
   if (isMobile) {
     const mobileLog = document.getElementById("mobileChatLog");
     if (mobileLog && chatLog) {
-      mobileLog.innerHTML = chatLog.innerHTML;
-      mobileLog.scrollTop = mobileLog.scrollHeight;
+      syncChatLog(mobileLog, chatLog);
     }
   }
 

@@ -71,7 +71,7 @@ def create_extra_tools(store: "TaskStore", user_id: str):
         from ...context import build_user_context
 
         prefs = _read_preferences(store, user_id=user_id)
-        ctx = build_user_context(store.list_tasks(None, user_id=user_id), **prefs)
+        ctx = build_user_context(store.list_tasks(None, user_id=user_id), store=store, user_id=user_id, **prefs)
         return _to_json({
             "now": ctx.now.isoformat(),
             "energy": ctx.energy,
@@ -84,8 +84,8 @@ def create_extra_tools(store: "TaskStore", user_id: str):
         from ...context import build_user_context, daily_review as _review
 
         prefs = _read_preferences(store, user_id=user_id)
-        ctx = build_user_context(store.list_tasks(None, user_id=user_id), **prefs)
-        return _review(store.list_tasks(None, user_id=user_id), ctx)
+        ctx = build_user_context(store.list_tasks(None, user_id=user_id), store=store, user_id=user_id, **prefs)
+        return _review(store.list_tasks(None, user_id=user_id), ctx, store=store, user_id=user_id)
 
     @function_tool
     def batch_complete_tasks(task_ids: list[int]) -> str:

@@ -7,6 +7,7 @@
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import secrets
@@ -51,14 +52,24 @@ def wait_for_server(url: str, process: subprocess.Popen, timeout: float = 40) ->
 
 
 def seed_pending(db_path: Path, user_id: str, task_id: int, approval_id: str) -> None:
-    payload = [{"id": approval_id, "tool": "drop_task", "arguments": {"task_id": task_id},
-                "summary": f"放弃任务 #{task_id}「浏览器验收任务」",
-                "created_at": datetime.now(timezone.utc).isoformat()}]
+    arguments = {"task_id": task_id}
+    arguments_json = json.dumps(arguments, ensure_ascii=False, sort_keys=True)
+    dedupe_key = hashlib.sha256(
+        json.dumps(["drop_task", arguments_json], ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
     with sqlite3.connect(db_path) as connection:
         connection.execute(
-            "INSERT INTO user_memory (user_id, key, value, updated_at) VALUES (?, ?, ?, ?) "
-            "ON CONFLICT(user_id, key) DO UPDATE SET value = excluded.value",
-            (user_id, "pending_approvals", json.dumps(payload, ensure_ascii=False), datetime.now(timezone.utc).isoformat()),
+            "INSERT INTO pending_approvals "
+            "(user_id, id, tool, arguments, summary, status, created_at, dedupe_key) "
+            "VALUES (?, ?, 'drop_task', ?, ?, 'pending', ?, ?)",
+            (
+                user_id,
+                approval_id,
+                arguments_json,
+                f"放弃任务 #{task_id}「浏览器验收任务」",
+                datetime.now(timezone.utc).isoformat(),
+                dedupe_key,
+            ),
         )
         connection.commit()
 

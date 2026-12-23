@@ -41,6 +41,7 @@ def test_mysql_focus_direct_input_validation_does_not_connect(monkeypatch, overr
         pytest.fail("input validation must run before any MySQL connection")
 
     monkeypatch.setattr(store, "_connect", unexpected_connect)
+    monkeypatch.setattr(store, "_connect_unpooled", unexpected_connect)
     started = datetime.now(timezone.utc) - timedelta(minutes=1)
     fields = {
         "actual_seconds": 73,
@@ -193,7 +194,7 @@ def test_mysql_focus_session_lock_serializes_concurrent_duplicates(monkeypatch):
             return Cursor()
         raise AssertionError(f"unexpected SQL: {sql}")
 
-    monkeypatch.setattr(store, "_connect", fake_connect)
+    monkeypatch.setattr(store, "_connect_unpooled", fake_connect)
     monkeypatch.setattr(store, "_execute", fake_execute)
     session_id = "3" * 32
     started_at = datetime.now(timezone.utc)
@@ -289,7 +290,7 @@ def test_mysql_focus_idempotency_conflicts_and_isolates_users_in_simulation(monk
             return Cursor()
         raise AssertionError(f"unexpected SQL: {sql}")
 
-    monkeypatch.setattr(store, "_connect", fake_connect)
+    monkeypatch.setattr(store, "_connect_unpooled", fake_connect)
     monkeypatch.setattr(store, "_execute", fake_execute)
     started = datetime.now(timezone.utc) - timedelta(minutes=1)
     ended = datetime.now(timezone.utc)

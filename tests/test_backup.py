@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hashlib
+import sqlite3
 from copy import deepcopy
 from datetime import datetime, timezone
 
@@ -109,8 +111,11 @@ def test_v2_round_trip_remaps_ids_and_preserves_fields_and_other_users(tmp_path)
     target.set_memory("keep", "unchanged", user_id="other")
     session = target.login_user("recipient", "backup-test-password")
     assert session
+    stored_session_token = hashlib.sha256(session.encode("utf-8")).hexdigest()
+    assert _table_rows(target, "sessions", "token = ?", (session,)) == []
     users_before = _table_rows(target, "users", "id != ?", ("recipient",))
-    sessions_before = _table_rows(target, "sessions", "token = ?", (session,))
+    sessions_before = _table_rows(target, "sessions", "token = ?", (stored_session_token,))
+    assert sessions_before, "session 应按 SHA-256(token) 落库"
     other_tasks_before = _table_rows(target, "tasks", "user_id = ?", ("other",))
     other_relations_before = _table_rows(target, "task_relations", "user_id = ?", ("other",))
     other_memory_before = _table_rows(target, "user_memory", "user_id = ?", ("other",))
@@ -165,7 +170,7 @@ def test_v2_round_trip_remaps_ids_and_preserves_fields_and_other_users(tmp_path)
         ("theme", "sage", backup["memory_updated_at"]["theme"])
     ]
     assert _table_rows(target, "users", "id != ?", ("recipient",)) == users_before
-    assert _table_rows(target, "sessions", "token = ?", (session,)) == sessions_before
+    assert _table_rows(target, "sessions", "token = ?", (stored_session_token,)) == sessions_before
     assert _table_rows(target, "tasks", "user_id = ?", ("other",)) == other_tasks_before
     assert _table_rows(target, "task_relations", "user_id = ?", ("other",)) == other_relations_before
     assert _table_rows(target, "user_memory", "user_id = ?", ("other",)) == other_memory_before
@@ -236,7 +241,11 @@ def test_v2_restore_ignores_events_not_owned_by_current_user(tmp_path):
     _register(store, "recipient")
     _register(store, "other")
     other_task = store.create_task("其他用户任务", user_id="other")
-    with store._connect() as conn:
+    # Simulate a legacy database that may contain orphaned events; the store's
+    # normal connections enable foreign_keys=ON, so seed the dirty fixture on a
+    # raw connection with FK enforcement disabled.
+    with sqlite3.connect(store.db_path) as conn:
+        conn.execute("PRAGMA foreign_keys=OFF")
         conn.executemany(
             "INSERT INTO task_events (task_id, event_type, payload, created_at) VALUES (?, ?, ?, ?)",
             [
@@ -347,3 +356,19 @@ def test_v1_write_failure_rolls_back_tasks_events_and_memory(tmp_path, monkeypat
     with pytest.raises(RuntimeError, match="injected memory write failure"):
         store.import_user_data(package, user_id="target")
     assert _snapshot(store) == before
+
+
+def test_v2_restore_rejects_pending_approval_domain(tmp_path):
+    store = SQLiteTaskStore(tmp_path / "pending-restore.sqlite3")
+    _register(store, "target")
+    store.create_pending_approval("target", {
+        "id": "pending-restore",
+        "tool": "drop_task",
+        "arguments": {"task_id": 1},
+        "summary": "待确认操作",
+        "created_at": "2026-10-08T00:00:00+00:00",
+    })
+    backup = store.export_user_data(user_id="target")
+    assert backup["tasks"] == []
+    with pytest.raises(BackupNotEmptyError):
+        store.restore_user_data(backup, user_id="target")

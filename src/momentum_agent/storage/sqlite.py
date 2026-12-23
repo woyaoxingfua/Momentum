@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import itertools
+import hashlib
+import json
 import os
 import sqlite3
 from contextlib import contextmanager
@@ -51,7 +53,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     notes TEXT,
     parent_task_id INTEGER REFERENCES tasks(id),
     recurrence TEXT,
-    user_id TEXT NOT NULL DEFAULT 'default' REFERENCES users(id),
+    user_id TEXT NOT NULL DEFAULT 'default',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     tags TEXT
@@ -62,7 +64,7 @@ CREATE TABLE IF NOT EXISTS task_relations (
     source_task_id INTEGER NOT NULL REFERENCES tasks(id),
     target_task_id INTEGER NOT NULL REFERENCES tasks(id),
     relation_type TEXT NOT NULL,
-    user_id TEXT NOT NULL DEFAULT 'default' REFERENCES users(id),
+    user_id TEXT NOT NULL DEFAULT 'default',
     created_at TEXT NOT NULL,
     UNIQUE(source_task_id, target_task_id, relation_type)
 );
@@ -113,12 +115,54 @@ CREATE TABLE IF NOT EXISTS task_done_occurrences (
     created_at TEXT NOT NULL,
     UNIQUE (user_id, source_task_id, source_done_event_id)
 );
+
+CREATE TABLE IF NOT EXISTS pending_approvals (
+    user_id TEXT NOT NULL,
+    id TEXT NOT NULL,
+    tool TEXT NOT NULL,
+    arguments TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    created_at TEXT NOT NULL,
+    consumed_at TEXT,
+    dedupe_key TEXT,
+    PRIMARY KEY (user_id, id)
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_pending_approvals_dedupe
+ON pending_approvals(user_id, dedupe_key)
+WHERE dedupe_key IS NOT NULL;
 """
 
 DEFAULT_USER = "default"
 
 # 内存库名称编号：保证同一进程内每个内存库唯一（不要用 id()，会被复用）
 _memory_store_counter = itertools.count(1)
+
+
+def pending_row_to_dict(row: Any) -> dict:
+    """把 pending_approvals 行转成审批条目（参数 JSON 损坏时安全降级为空参数）。"""
+    raw_arguments = row["arguments"]
+    try:
+        arguments = json.loads(raw_arguments) if raw_arguments else {}
+    except (TypeError, ValueError):
+        arguments = {}
+    if not isinstance(arguments, dict):
+        arguments = {}
+    return {
+        "id": row["id"],
+        "tool": row["tool"],
+        "arguments": arguments,
+        "summary": row["summary"],
+        "created_at": row["created_at"],
+    }
+
+
+def pending_dedupe_key(tool: str, arguments_json: str) -> str:
+    payload = json.dumps(
+        [tool, arguments_json], ensure_ascii=False, separators=(",", ":")
+    ).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
 
 
 class SQLiteTaskStore:
@@ -174,6 +218,15 @@ class SQLiteTaskStore:
         else:
             conn = sqlite3.connect(self.db_path)
         conn.row_factory = sqlite3.Row
+        try:
+            conn.execute("PRAGMA busy_timeout=5000")
+            conn.execute("PRAGMA foreign_keys=ON")
+            if not self._memory_uri:
+                # 文件库开启 WAL，提升多进程/多线程并发读写能力；内存库不支持 WAL。
+                conn.execute("PRAGMA journal_mode=WAL")
+        except sqlite3.Error:
+            conn.close()
+            raise
         return conn
 
     def close(self) -> None:
@@ -207,7 +260,7 @@ class SQLiteTaskStore:
                 "INSERT INTO users (id, display_name, password_hash, created_at) VALUES (?, ?, ?, ?)",
                 (DEFAULT_USER, "默认用户", hash_password("momentum"), encode_dt(utcnow())),
             )
-            log.info("created default user (password: momentum)")
+            log.info("created default user %r with bootstrap password; change it on first login", DEFAULT_USER)
 
     def _migrate(self, conn: sqlite3.Connection) -> None:
         # 迁移 users 表：添加 password_hash 列（兼容旧数据库）
@@ -228,7 +281,9 @@ class SQLiteTaskStore:
             conn.execute("ALTER TABLE tasks ADD COLUMN recurrence TEXT")
         if "user_id" not in cols:
             log.info("migration: adding user_id column")
-            conn.execute("ALTER TABLE tasks ADD COLUMN user_id TEXT NOT NULL DEFAULT 'default' REFERENCES users(id)")
+            # Keep legacy migration compatible with PRAGMA foreign_keys=ON:
+            # SQLite forbids ADD COLUMN ... REFERENCES with a non-NULL default.
+            conn.execute("ALTER TABLE tasks ADD COLUMN user_id TEXT NOT NULL DEFAULT 'default'")
         if "tags" not in cols:
             log.info("migration: adding tags column")
             conn.execute("ALTER TABLE tasks ADD COLUMN tags TEXT")
@@ -255,46 +310,71 @@ class SQLiteTaskStore:
             )
 
     def login_user(self, user_id: str, password: str) -> str | None:
-        from ..auth import generate_token, utcnow as auth_now, verify_password
+        from ..auth import (
+            PBKDF2_ITERATIONS,
+            dummy_verify_password,
+            generate_token,
+            hash_password,
+            hash_token,
+            utcnow as auth_now,
+            verify_password,
+        )
         with self._connect() as conn:
             row = conn.execute(
                 "SELECT password_hash FROM users WHERE id = ?", (user_id,)
             ).fetchone()
             if not row:
+                dummy_verify_password(password)
                 log_security_event("login_failed", user_id, "用户不存在")
                 return None
             if not verify_password(password, row["password_hash"]):
                 log_security_event("login_failed", user_id, "密码错误")
                 return None
+            if not str(row["password_hash"]).startswith(
+                f"pbkdf2_sha256${PBKDF2_ITERATIONS}$"
+            ):
+                conn.execute(
+                    "UPDATE users SET password_hash = ? WHERE id = ?",
+                    (hash_password(password), user_id),
+                )
             token = generate_token()
             now = auth_now()
             conn.execute(
+                "DELETE FROM sessions WHERE expires_at IS NULL OR expires_at < ?",
+                (encode_dt(now),),
+            )
+            conn.execute(
                 "INSERT OR REPLACE INTO sessions (token, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)",
-                (token, user_id, encode_dt(now), encode_dt(now + SESSION_LIFETIME)),
+                (hash_token(token), user_id, encode_dt(now), encode_dt(now + SESSION_LIFETIME)),
             )
         log.info("login user=%r", user_id)
         return token
 
     def validate_session(self, token: str) -> str | None:
-        from ..auth import utcnow as auth_now
+        from ..auth import hash_token, utcnow as auth_now
+        if not isinstance(token, str) or not token:
+            return None
+        token_hash = hash_token(token)
+        now = auth_now()
         with self._connect() as conn:
             row = conn.execute(
-                "SELECT user_id, expires_at FROM sessions WHERE token = ?", (token,)
+                "SELECT user_id, expires_at FROM sessions WHERE token = ?", (token_hash,)
             ).fetchone()
             if not row:
                 return None
             expires = decode_dt(row["expires_at"])
-            if expires and expires < auth_now():
-                conn.execute("DELETE FROM sessions WHERE token = ?", (token,))
+            if expires is None or expires < now:
+                conn.execute("DELETE FROM sessions WHERE token = ?", (token_hash,))
                 return None
             return row["user_id"]
 
     def logout_user(self, token: str | None) -> None:
-        if not token:
+        from ..auth import hash_token
+        if not token or not isinstance(token, str):
             return
-        log.info("logout token=...%s", token[-8:])
+        log.info("logout session revoked")
         with self._connect() as conn:
-            conn.execute("DELETE FROM sessions WHERE token = ?", (token,))
+            conn.execute("DELETE FROM sessions WHERE token = ?", (hash_token(token),))
 
     def change_password(self, user_id: str, old_password: str, new_password: str) -> bool:
         from ..auth import verify_password, hash_password
@@ -1397,6 +1477,130 @@ class SQLiteTaskStore:
                 "SELECT key, value FROM user_memory WHERE user_id = ?", (user_id,)
             ).fetchall()
         return {row["key"]: row["value"] for row in rows}
+
+    def set_memory_if_unchanged(
+        self, key: str, expected_old: str | None, value: str, user_id: str = DEFAULT_USER
+    ) -> bool:
+        """仅当当前值与 expected_old 一致时写入；expected_old=None 表示仅新建。"""
+        now = encode_dt(utcnow())
+        with self._connect() as conn:
+            if expected_old is None:
+                try:
+                    conn.execute(
+                        "INSERT INTO user_memory (user_id, key, value, updated_at) VALUES (?, ?, ?, ?)",
+                        (user_id, key, value, now),
+                    )
+                    return True
+                except sqlite3.IntegrityError:
+                    return False
+            cursor = conn.execute(
+                "UPDATE user_memory SET value = ?, updated_at = ? "
+                "WHERE user_id = ? AND key = ? AND value = ?",
+                (value, now, user_id, key, expected_old),
+            )
+            return cursor.rowcount == 1
+
+    # ── approvals ─────────────────────────────────────────────────
+
+    def list_pending_approvals(self, user_id: str = DEFAULT_USER) -> list[dict]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT id, tool, arguments, summary, created_at FROM pending_approvals "
+                "WHERE user_id = ? AND status = 'pending' ORDER BY created_at, id",
+                (user_id,),
+            ).fetchall()
+        return [pending_row_to_dict(row) for row in rows]
+
+    def create_pending_approval(self, user_id: str, approval: dict) -> dict:
+        approval_id = str(approval.get("id") or "")
+        tool = str(approval.get("tool") or "")
+        arguments = approval.get("arguments")
+        if not isinstance(arguments, dict):
+            arguments = {}
+        arguments_json = json.dumps(arguments, ensure_ascii=False, sort_keys=True)
+        dedupe_key = pending_dedupe_key(tool, arguments_json)
+        summary = str(approval.get("summary") or "")
+        created_at = str(approval.get("created_at") or encode_dt(utcnow()))
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            existing_id = conn.execute(
+                "SELECT id, tool, arguments, summary, created_at FROM pending_approvals "
+                "WHERE user_id = ? AND id = ?",
+                (user_id, approval_id),
+            ).fetchone()
+            if existing_id is not None:
+                return pending_row_to_dict(existing_id)
+            existing = conn.execute(
+                "SELECT id, tool, arguments, summary, created_at FROM pending_approvals "
+                "WHERE user_id = ? AND status = 'pending' AND dedupe_key = ? "
+                "ORDER BY created_at, id LIMIT 1",
+                (user_id, dedupe_key),
+            ).fetchone()
+            if existing is None:
+                existing = conn.execute(
+                    "SELECT id, tool, arguments, summary, created_at FROM pending_approvals "
+                    "WHERE user_id = ? AND status = 'pending' AND tool = ? AND arguments = ? "
+                    "ORDER BY created_at, id LIMIT 1",
+                    (user_id, tool, arguments_json),
+                ).fetchone()
+            if existing is not None:
+                return pending_row_to_dict(existing)
+            try:
+                conn.execute(
+                    "INSERT INTO pending_approvals "
+                    "(user_id, id, tool, arguments, summary, status, created_at, dedupe_key) "
+                    "VALUES (?, ?, ?, ?, ?, 'pending', ?, ?)",
+                    (
+                        user_id,
+                        approval_id,
+                        tool,
+                        arguments_json,
+                        summary,
+                        created_at,
+                        dedupe_key,
+                    ),
+                )
+            except sqlite3.IntegrityError:
+                row = conn.execute(
+                    "SELECT id, tool, arguments, summary, created_at FROM pending_approvals "
+                    "WHERE user_id = ? AND id = ?",
+                    (user_id, approval_id),
+                ).fetchone()
+                if row is None:
+                    row = conn.execute(
+                        "SELECT id, tool, arguments, summary, created_at FROM pending_approvals "
+                        "WHERE user_id = ? AND status = 'pending' AND dedupe_key = ? "
+                        "ORDER BY created_at, id LIMIT 1",
+                        (user_id, dedupe_key),
+                    ).fetchone()
+                if row is not None:
+                    return pending_row_to_dict(row)
+                raise
+        return {
+            "id": approval_id,
+            "tool": tool,
+            "arguments": arguments,
+            "summary": summary,
+            "created_at": created_at,
+        }
+
+    def consume_pending_approval(self, user_id: str, approval_id: str) -> dict | None:
+        """原子消费一条待确认操作：只有把 pending 改成 consumed 的那次调用成功。"""
+        approval_id = str(approval_id)
+        with self._connect() as conn:
+            result = conn.execute(
+                "UPDATE pending_approvals SET status = 'consumed', consumed_at = ?, dedupe_key = NULL "
+                "WHERE user_id = ? AND id = ? AND status = 'pending'",
+                (encode_dt(utcnow()), user_id, approval_id),
+            )
+            if result.rowcount != 1:
+                return None
+            row = conn.execute(
+                "SELECT id, tool, arguments, summary, created_at FROM pending_approvals "
+                "WHERE user_id = ? AND id = ?",
+                (user_id, approval_id),
+            ).fetchone()
+            return pending_row_to_dict(row) if row is not None else None
 
     # ── search ───────────────────────────────────────────────────────
 

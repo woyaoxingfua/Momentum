@@ -305,8 +305,8 @@ momentum-agent reject <id>
 ```
 
 对应的 HTTP 接口是 `GET /api/approvals`、`POST /api/approvals/approve`、`POST /api/approvals/reject`。
-待确认项保存在 `user_memory` 的 `pending_approvals` 里，因此进程重启不会丢失；
-同一条待确认项无论批准还是取消都会被消费掉，不会被执行两次。
+待确认项保存在独立的 `pending_approvals` 表（旧 `user_memory.pending_approvals` 会兼容迁移），因此进程重启不会丢失；
+同一条待确认项无论批准还是取消都会被原子消费掉，不会被执行两次。v2 恢复会拒绝仍有待确认操作的账号，待确认项本身不随备份迁移。
 受保护的工具通过环境变量配置（默认 `drop_task`）：
 
 ```bash

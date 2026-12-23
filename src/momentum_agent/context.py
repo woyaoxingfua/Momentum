@@ -22,6 +22,9 @@ def build_user_context(
     daily_capacity_minutes: int | None = None,
     working_hours_start: str | None = None,
     working_hours_end: str | None = None,
+    store=None,
+    user_id: str = "default",
+    blocked_task_ids: set[int] | frozenset[int] | None = None,
 ) -> UserContext:
     current = now or datetime.now().astimezone()
     overdue_count = sum(1 for task in tasks if task.due_at and task.due_at < current)
@@ -36,13 +39,61 @@ def build_user_context(
 
     available = daily_capacity_minutes or 45
     energy = _estimate_energy(current, working_hours_start, working_hours_end)
+    blocked = _collect_blocked_task_ids(
+        tasks, store=store, user_id=user_id, explicit=blocked_task_ids
+    )
 
     return UserContext(
         now=current,
         energy=energy,
         available_minutes_today=available,
         recent_pattern=pattern,
+        blocked_task_ids=blocked,
     )
+
+
+def _collect_blocked_task_ids(
+    tasks: list[Task],
+    *,
+    store=None,
+    user_id: str = "default",
+    explicit: set[int] | frozenset[int] | None = None,
+) -> frozenset[int]:
+    blocked = {int(task_id) for task_id in (explicit or set())}
+    for task in tasks:
+        if getattr(task, "blocked", False) is True or getattr(task, "is_blocked", False) is True:
+            blocked.add(task.id)
+    checker = getattr(store, "is_task_blocked", None) if store is not None else None
+    if callable(checker):
+        for task in tasks:
+            try:
+                try:
+                    is_blocked = checker(task.id, user_id=user_id)
+                except TypeError:
+                    is_blocked = checker(task.id)
+            except Exception:
+                continue
+            if is_blocked:
+                blocked.add(task.id)
+    return frozenset(blocked)
+
+
+def _is_task_blocked(task: Task, context: UserContext, *, store=None, user_id: str = "default") -> bool:
+    if task.id in getattr(context, "blocked_task_ids", frozenset()):
+        return True
+    if getattr(task, "blocked", False) is True or getattr(task, "is_blocked", False) is True:
+        return True
+    if store is not None:
+        checker = getattr(store, "is_task_blocked", None)
+        if callable(checker):
+            try:
+                try:
+                    return bool(checker(task.id, user_id=user_id))
+                except TypeError:
+                    return bool(checker(task.id))
+            except Exception:
+                return False
+    return False
 
 
 def _estimate_energy(now: datetime, start: str | None, end: str | None) -> str:
@@ -67,11 +118,13 @@ def _estimate_energy(now: datetime, start: str | None, end: str | None) -> str:
     return "medium"
 
 
-def choose_next_action(tasks: list[Task], context: UserContext) -> str:
+def choose_next_action(tasks: list[Task], context: UserContext, *, store=None, user_id: str = "default") -> str:
     if not tasks:
         return "💫 今天没有待办！这是个很棒的状态，建议花 5 分钟规划一个最想推进的小目标。"
 
-    task = ranked_tasks(tasks, context)[0]
+    ranked = ranked_tasks(tasks, context, store=store, user_id=user_id)
+    unblocked = [item for item in ranked if not _is_task_blocked(item, context, store=store, user_id=user_id)]
+    task = (unblocked or ranked)[0]
     minutes = task.estimated_minutes or 25
 
     # 场景化建议
@@ -85,7 +138,13 @@ def choose_next_action(tasks: list[Task], context: UserContext) -> str:
     # 检查是否有正在进行的任务
     doing_tasks = [t for t in tasks if t.status.value == "doing"]
     if doing_tasks:
-        return f"🔄 你有进行中的任务「{doing_tasks[0].title}」，建议先完成它再开始新任务，保持专注！"
+        doing_ranked = ranked_tasks(doing_tasks, context, store=store, user_id=user_id)
+        unblocked_doing = [
+            item for item in doing_ranked
+            if not _is_task_blocked(item, context, store=store, user_id=user_id)
+        ]
+        if unblocked_doing:
+            return f"🔄 你有进行中的任务「{unblocked_doing[0].title}」，建议先完成它再开始新任务，保持专注！"
 
     # 大任务建议
     if minutes > context.available_minutes_today:
@@ -113,18 +172,36 @@ def choose_next_action(tasks: list[Task], context: UserContext) -> str:
     return f"✅ {time_suggestion}\n今天优先做「{task.title}」，预计 {minutes} 分钟就能看到明确进展。"
 
 
-def ranked_tasks(tasks: list[Task], context: UserContext) -> list[Task]:
-    return sorted(tasks, key=lambda task: (-task_score(task, context), task.due_at or context.now, task.id))
+def ranked_tasks(tasks: list[Task], context: UserContext, *, store=None, user_id: str = "default") -> list[Task]:
+    return sorted(
+        tasks,
+        key=lambda task: (
+            -task_score(
+                task,
+                context,
+                blocked=_is_task_blocked(task, context, store=store, user_id=user_id),
+            ),
+            task.due_at or context.now,
+            task.id,
+        ),
+    )
 
 
-def task_score(task: Task, context: UserContext) -> int:
+def task_score(task: Task, context: UserContext, *, blocked: bool | None = None) -> int:
     score = 0
     score += {"high": 30, "medium": 15, "low": 5}.get(task.priority.value, 15)
 
     if task.due_at:
         delta = task.due_at - context.now
         if delta.total_seconds() < 0:
-            score += 80
+            overdue_hours = -delta.total_seconds() / 3600.0
+            if overdue_hours <= 24:
+                score += 80
+            else:
+                # 长期逾期按天衰减并设下限：避免陈年低优任务压过 24h 内的高优截止任务。
+                overdue_days = overdue_hours / 24.0
+                decayed = 80 - 14 * (overdue_days - 1)
+                score += int(max(12, decayed))
         elif delta <= timedelta(hours=24):
             score += 55
         elif delta <= timedelta(days=3):
@@ -143,10 +220,16 @@ def task_score(task: Task, context: UserContext) -> int:
     if task.parent_task_id is not None:
         score += 10
 
+    if blocked is None:
+        blocked = task.id in getattr(context, "blocked_task_ids", frozenset())
+    if blocked:
+        # 被未完成依赖阻塞的任务始终排在可执行任务之后；多个阻塞任务之间仍保留相对分差。
+        score -= 200
+
     return score
 
 
-def daily_review(tasks: list[Task], context: UserContext) -> str:
+def daily_review(tasks: list[Task], context: UserContext, *, store=None, user_id: str = "default") -> str:
     if not tasks:
         return "✨ 太棒了！当前没有开放任务。\n💡 建议：花 10 分钟规划一个明天最想完成的小目标，或者享受这段闲暇时光！"
 
@@ -162,7 +245,13 @@ def daily_review(tasks: list[Task], context: UserContext) -> str:
     ]
     large = [task for task in tasks if (task.estimated_minutes or 0) >= 90]
     high_priority = [task for task in tasks if task.priority.value == "high"]
-    next_task = ranked_tasks(tasks, context)[0]
+    ranked = ranked_tasks(tasks, context, store=store, user_id=user_id)
+    unblocked = [item for item in ranked if not _is_task_blocked(item, context, store=store, user_id=user_id)]
+    next_task = (unblocked or ranked)[0]
+    due_today_ids = {task.id for task in due_today}
+    actionable_due_today = [
+        item for item in unblocked if item.id in due_today_ids
+    ]
     
     # 统计分析
     total_tasks = len(tasks)
@@ -189,10 +278,15 @@ def daily_review(tasks: list[Task], context: UserContext) -> str:
     # 今日重点建议
     if due_today:
         lines.append(f"🎯 今日重点：有 {len(due_today)} 个任务今天到期")
-        if len(due_today) <= 3:
-            lines.append(f"   分别是：{', '.join([f'「{t.title}」' for t in due_today])}")
+        if actionable_due_today:
+            if len(actionable_due_today) <= 3:
+                lines.append(
+                    f"   分别是：{', '.join([f'「{t.title}」' for t in actionable_due_today])}"
+                )
+            else:
+                lines.append(f"   建议先完成「{actionable_due_today[0].title}」")
         else:
-            lines.append(f"   建议先完成「{due_today[0].title}」")
+            lines.append("   这些到期任务当前被依赖阻塞，先处理前置任务")
     
     if overdue:
         lines.append("")
@@ -236,7 +330,7 @@ def priority_rank(priority: str) -> int:
     return {"high": 0, "medium": 1, "low": 2}.get(priority, 1)
 
 
-def heartbeat_suggestion(tasks: list[Task], context: UserContext) -> str:
+def heartbeat_suggestion(tasks: list[Task], context: UserContext, *, store=None, user_id: str = "default") -> str:
     """Generate a friendly, proactive heartbeat suggestion for the user.
 
     This should be a natural, engaging message that makes the user want to
@@ -255,8 +349,13 @@ def heartbeat_suggestion(tasks: list[Task], context: UserContext) -> str:
         if task.due_at and task.due_at.date() == context.now.date()
     ]
     doing_tasks = [task for task in tasks if task.status.value == "doing"]
-    ranked = ranked_tasks(tasks, context)
-    next_task = ranked[0]
+    ranked = ranked_tasks(tasks, context, store=store, user_id=user_id)
+    unblocked = [item for item in ranked if not _is_task_blocked(item, context, store=store, user_id=user_id)]
+    next_task = (unblocked or ranked)[0]
+    overdue_ids = {task.id for task in overdue}
+    due_today_ids = {task.id for task in due_today}
+    actionable_overdue = [item for item in unblocked if item.id in overdue_ids]
+    actionable_due_today = [item for item in unblocked if item.id in due_today_ids]
 
     hour = context.now.hour
 
@@ -272,19 +371,31 @@ def heartbeat_suggestion(tasks: list[Task], context: UserContext) -> str:
 
     # Different suggestion strategies
     if overdue:
-        suggestions.append(
-            f"看到有 {len(overdue)} 个任务过期了，没关系！"
-            f"要不要先快速处理一下「{overdue[0].title}」？"
-        )
+        if actionable_overdue:
+            suggestions.append(
+                f"看到有 {len(overdue)} 个任务过期了，没关系！"
+                f"要不要先快速处理一下「{actionable_overdue[0].title}」？"
+            )
+        else:
+            suggestions.append(
+                f"看到有 {len(overdue)} 个任务过期了，但它们当前被依赖阻塞；"
+                f"可以先推进「{next_task.title}」。"
+            )
     elif doing_tasks:
+        doing_ranked = ranked_tasks(doing_tasks, context, store=store, user_id=user_id)
+        unblocked_doing = [
+            item for item in doing_ranked
+            if not _is_task_blocked(item, context, store=store, user_id=user_id)
+        ]
+        doing_best = (unblocked_doing or doing_ranked)[0]
         suggestions.append(
-            f"你有正在进行的任务「{doing_tasks[0].title}」，"
-            f"要不要继续推进它？预计还需要 {doing_tasks[0].estimated_minutes or 25} 分钟。"
+            f"你有正在进行的任务「{doing_best.title}」，"
+            f"要不要继续推进它？预计还需要 {doing_best.estimated_minutes or 25} 分钟。"
         )
-    elif due_today:
+    elif actionable_due_today:
         suggestions.append(
             f"今天有 {len(due_today)} 个任务要完成，"
-            f"「{due_today[0].title}」是个不错的起点！"
+            f"「{actionable_due_today[0].title}」是个不错的起点！"
         )
     elif next_task.priority.value == "high":
         suggestions.append(

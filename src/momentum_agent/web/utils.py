@@ -10,6 +10,39 @@ if TYPE_CHECKING:
     from .server import MomentumHandler
 
 
+def header_value(headers, name: str):
+    """大小写无关地读取 HTTP 头（兼容真实 HTTPMessage 与测试中的普通 dict）。"""
+    if headers is None:
+        return None
+    try:
+        value = headers.get(name)
+    except Exception:
+        value = None
+    if value is not None:
+        return value
+    try:
+        items = headers.items()
+    except Exception:
+        return None
+    target = name.lower()
+    for key, val in items:
+        if str(key).lower() == target:
+            return val
+    return None
+
+
+def parse_bearer_token(authorization: str | None) -> str | None:
+    """严格解析 Authorization: Bearer <token>（scheme 大小写不敏感，必须带正确前缀）。"""
+    if not isinstance(authorization, str):
+        return None
+    parts = authorization.strip().split()
+    if len(parts) != 2:
+        return None
+    if parts[0].lower() != "bearer":
+        return None
+    return parts[1] or None
+
+
 def task_to_json(task) -> dict:
     return {
         "id": task.id,

@@ -1,6 +1,6 @@
 import { requestJson } from "./api.js";
 import { initTasks, saveEdit, saveSubtask, savePostpone, loadTasks, setTaskStatusFilter, getTaskStatusFilter, renderTasks, renderCurrentTasks, setSortMode, getSortMode, openTaskEditDialog, completeTask as completeTaskAction } from "./tasks.js";
-import { initChat, setAfterChat, sendChat, sendToAgent, loadChatHistory } from "./chat.js";
+import { initChat, setAfterChat, sendChat, sendToAgent, loadChatHistory, syncChatLog } from "./chat.js";
 import { initAdvice, loadAdvice, loadReview, getTodayReviewUrl, syncReviewTask } from "./advice.js";
 import { formatActualFocusDuration } from "./advice-review.mjs";
 import { initConfig, loadConfig, saveConfig, setOnConfigSaved } from "./config.js";
@@ -150,7 +150,7 @@ async function exportData() {
 function clearImages() {
   uploadedImages = [];
   const preview = $("#imagePreview");
-  if (preview) { preview.innerHTML = ""; preview.style.display = "none"; }
+  if (preview) { preview.replaceChildren(); preview.style.display = "none"; }
 }
 
 function handleImageUpload(event) {
@@ -169,15 +169,19 @@ function handleImageUpload(event) {
 
       const item = document.createElement("div");
       item.className = "image-preview-item";
-      item.innerHTML = `
-        <img src="${e.target.result}" alt="Preview" />
-        <button class="remove-btn" title="移除">×</button>`;
-
-      item.querySelector(".remove-btn").onclick = () => {
+      const img = document.createElement("img");
+      img.src = e.target.result;
+      img.alt = "Preview";
+      const removeButton = document.createElement("button");
+      removeButton.className = "remove-btn";
+      removeButton.title = "移除";
+      removeButton.textContent = "×";
+      removeButton.onclick = () => {
         const index = uploadedImages.indexOf(base64);
         if (index > -1) { uploadedImages.splice(index, 1); item.remove(); }
         if (uploadedImages.length === 0) preview.style.display = "none";
       };
+      item.append(img, removeButton);
       preview.appendChild(item);
     };
     reader.readAsDataURL(file);
@@ -384,8 +388,7 @@ function syncMobileChat() {
   const mobileLog = document.getElementById("mobileChatLog");
   const desktopLog = els.chatLog;
   if (mobileLog && desktopLog) {
-    mobileLog.innerHTML = desktopLog.innerHTML;
-    mobileLog.scrollTop = mobileLog.scrollHeight;
+    syncChatLog(mobileLog, desktopLog);
   }
 }
 

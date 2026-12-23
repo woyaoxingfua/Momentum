@@ -1,6 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import hashlib
+import threading
+from collections import OrderedDict
 from collections.abc import AsyncIterator
 from datetime import datetime
 from pathlib import Path
@@ -22,12 +26,74 @@ log = get_logger("agent")
 
 _conversation_history: dict[str, list] = {}
 MAX_HISTORY_ITEMS = 40  # 保留最近 40 条消息（约 20 轮对话）
+_conversation_history_lock = threading.RLock()
 
-# Agent 实例缓存 — 避免每次请求都重建长 system prompt 和工具定义
-_agent_cache: dict[tuple, object] = {}
+# Agent 实例缓存 — 避免每次请求都重建长 system prompt 和工具定义（有界 LRU）
+MAX_CACHE_ITEMS = 64
+MAX_INPUT_CHARS = 10000
+MAX_OUTPUT_CHARS = 50000
+_agent_cache: OrderedDict[tuple, object] = OrderedDict()
+_agent_cache_lock = threading.Lock()
 
 
 CHAT_HISTORY_MEMORY_KEY = "chat_history"
+
+
+def _now_time_string() -> str:
+    return datetime.now().astimezone().strftime("%Y-%m-%d %H:%M %Z")
+
+
+def _dynamic_instructions(template: str, *, user_id: str):
+    """返回 Agents SDK 支持的动态 instructions 回调，每次运行时注入实时时间。"""
+
+    def render(_context=None, _agent=None) -> str:
+        return template.replace("{now_str}", _now_time_string()).replace("{user_id}", user_id)
+
+    return render
+
+
+def _lru_get(cache: "OrderedDict[tuple, object]", key: tuple):
+    value = cache.get(key)
+    if value is not None:
+        cache.move_to_end(key)
+    return value
+
+
+def _lru_set(cache: "OrderedDict[tuple, object]", key: tuple, value: object) -> None:
+    cache[key] = value
+    cache.move_to_end(key)
+    while len(cache) > MAX_CACHE_ITEMS:
+        cache.popitem(last=False)
+
+
+def _normalize_image_data(base64_data: str) -> tuple[str, str]:
+    """去掉可能的 data URI 前缀，并按解码后的魔数识别 MIME。"""
+    if not isinstance(base64_data, str):
+        return "", "image/jpeg"
+    value = base64_data.strip()
+    if value.startswith("data:") and "," in value:
+        value = value.split(",", 1)[1].strip()
+    try:
+        raw = base64.b64decode(value[:64], validate=False)
+    except Exception:
+        return value, "image/jpeg"
+    if raw.startswith(b"\x89PNG\r\n\x1a\n"):
+        return value, "image/png"
+    if raw.startswith(b"\xff\xd8\xff"):
+        return value, "image/jpeg"
+    if len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+        return value, "image/webp"
+    return value, "image/jpeg"
+
+
+def _detect_image_mime(base64_data: str) -> str:
+    """按 base64 解码后的文件头魔数识别图片 MIME；无法识别时保持旧的 image/jpeg 回落。"""
+    return _normalize_image_data(base64_data)[1]
+
+
+def _image_data_url(base64_data: str) -> str:
+    value, mime = _normalize_image_data(base64_data)
+    return f"data:{mime};base64,{value}"
 
 def plain_chat_history(user_id: str = DEFAULT_USER_ID, *, store=None, limit: int = MAX_HISTORY_ITEMS) -> list[dict]:
     """把持久化的对话历史收敛成可直接展示的纯文本轮次。
@@ -54,22 +120,227 @@ def plain_chat_history(user_id: str = DEFAULT_USER_ID, *, store=None, limit: int
 
 
 
-def _load_history_from_store(store, user_id: str) -> list:
-    """从存储里读回对话历史（重启/多 worker 场景）。"""
+def _read_history_state(store, user_id: str) -> tuple[str | None, list, bool]:
+    """返回 (原始 JSON, 清洗后的列表, 是否发生过清洗)，不产生写入。"""
     if store is None:
-        return []
+        return None, [], False
     try:
         raw = store.get_memory(CHAT_HISTORY_MEMORY_KEY, user_id=user_id)
     except Exception as exc:
         log.warning("读取对话历史失败：%s", exc)
-        return []
+        return None, [], False
     if not raw:
-        return []
+        return raw, [], False
     try:
         items = json.loads(raw)
     except (TypeError, ValueError):
+        return raw, [], False
+    if not isinstance(items, list):
+        return raw, [], False
+    cleaned = _sanitize_history(items)
+    return raw, cleaned, cleaned != items
+
+
+def _cas_history_write(store, user_id: str, expected_raw: str | None, value: list) -> bool:
+    """仅当存储内容仍等于 expected_raw 时写回，避免读路径/并发 worker 覆盖新历史。"""
+    if store is None:
+        return False
+    encoded = json.dumps(value, ensure_ascii=False, default=str)
+    cas = getattr(store, "set_memory_if_unchanged", None)
+    try:
+        if callable(cas):
+            return bool(cas(CHAT_HISTORY_MEMORY_KEY, expected_raw, encoded, user_id=user_id))
+        current = store.get_memory(CHAT_HISTORY_MEMORY_KEY, user_id=user_id)
+        if current != expected_raw:
+            return False
+        store.set_memory(CHAT_HISTORY_MEMORY_KEY, encoded, user_id=user_id)
+        return True
+    except Exception as exc:
+        log.warning("保存清洗后的对话历史失败：%s", exc)
+        return False
+
+
+def _load_history_from_store(store, user_id: str) -> list:
+    """从存储里读回对话历史（重启/多 worker 场景），脏数据用 CAS 安全自愈。"""
+    if store is None:
         return []
-    return items if isinstance(items, list) else []
+    cleaned: list = []
+    for _attempt in range(3):
+        raw, cleaned, changed = _read_history_state(store, user_id)
+        if not changed:
+            return cleaned
+        # 旧脏数据（孤儿 function_call_output、未闭合 function_call 等）会让后续请求一直 400；
+        # 仅在内容未变化时回写，避免覆盖其它 worker 刚写入的新历史。
+        if _cas_history_write(store, user_id, raw, cleaned):
+            return cleaned
+    return cleaned
+
+
+def _history_item_type(item) -> str | None:
+    if isinstance(item, dict):
+        value = item.get("type")
+    else:
+        value = getattr(item, "type", None)
+    return str(value) if value is not None else None
+
+
+def _history_item_role(item) -> str | None:
+    if isinstance(item, dict):
+        role = item.get("role")
+    else:
+        role = getattr(item, "role", None)
+    return str(role).lower() if role is not None else None
+
+
+def _history_call_id(item) -> str | None:
+    if isinstance(item, dict):
+        value = item.get("call_id")
+    else:
+        value = getattr(item, "call_id", None)
+    if value is None or value == "":
+        return None
+    return str(value)
+
+
+def _sanitize_history(items: list) -> list:
+    """清理无法通过 provider 校验的工具项：孤儿输出与未闭合调用一并移除。
+
+    Responses/Chat Completions 都要求 function_call_output 必须对应前面某个
+    function_call（按 call_id），且不能留下没有输出的 function_call。
+    """
+    if not isinstance(items, list):
+        return []
+    sanitized: list = []
+    pending: dict[str, list[int]] = {}
+    for item in items:
+        item_type = _history_item_type(item)
+        if item_type == "function_call":
+            call_id = _history_call_id(item)
+            if not call_id:
+                continue  # 没有 call_id 的调用无法配对，视为未闭合项
+            pending.setdefault(call_id, []).append(len(sanitized))
+            sanitized.append(item)
+        elif item_type == "function_call_output":
+            call_id = _history_call_id(item)
+            queue = pending.get(call_id) if call_id else None
+            if not queue:
+                continue  # 孤儿输出：找不到对应的 function_call
+            queue.pop(0)
+            if not queue:
+                pending.pop(call_id, None)
+            sanitized.append(item)
+        else:
+            sanitized.append(item)
+    if pending:
+        dangling = {position for positions in pending.values() for position in positions}
+        sanitized = [
+            item for index, item in enumerate(sanitized) if index not in dangling
+        ]
+    return sanitized
+
+
+def _history_atomic_units(items: list) -> list[tuple[int, int]]:
+    """把 function_call 与对应 function_call_output 合并成不可拆分的区间。"""
+    pending: dict[str, list[int]] = {}
+    intervals: list[tuple[int, int]] = []
+    for index, item in enumerate(items):
+        item_type = _history_item_type(item)
+        if item_type == "function_call":
+            call_id = _history_call_id(item)
+            if call_id:
+                pending.setdefault(call_id, []).append(index)
+        elif item_type == "function_call_output":
+            call_id = _history_call_id(item)
+            queue = pending.get(call_id) if call_id else None
+            if queue:
+                call_index = queue.pop(0)
+                if not queue:
+                    pending.pop(call_id, None)
+                intervals.append((call_index, index))
+    intervals.sort()
+    merged: list[tuple[int, int]] = []
+    for start, end in intervals:
+        if merged and start <= merged[-1][1]:
+            if end > merged[-1][1]:
+                merged[-1] = (merged[-1][0], end)
+        else:
+            merged.append((start, end))
+    units: list[tuple[int, int]] = []
+    cursor = 0
+    for start, end in merged:
+        while cursor < start:
+            units.append((cursor, cursor + 1))
+            cursor += 1
+        units.append((start, end + 1))
+        cursor = end + 1
+    while cursor < len(items):
+        units.append((cursor, cursor + 1))
+        cursor += 1
+    return units
+
+
+def _trim_history(items: list, max_items: int = MAX_HISTORY_ITEMS) -> list:
+    """按完整 user 轮次边界裁剪，并保证工具调用/输出成对保留、绝不劈开。"""
+    cleaned = _sanitize_history(items if isinstance(items, list) else [])
+    if not isinstance(max_items, int) or isinstance(max_items, bool) or max_items <= 0:
+        return []
+    n = len(cleaned)
+    if n <= max_items:
+        return cleaned
+
+    window_start = n - max_items
+    user_indices = [
+        index for index, item in enumerate(cleaned)
+        if _history_item_role(item) == "user"
+    ]
+    # 首选：窗口内最早的 user 消息作为起点，天然保留完整轮次。
+    for index in user_indices:
+        if index >= window_start:
+            candidate = _sanitize_history(cleaned[index:])
+            if len(candidate) <= max_items:
+                return candidate
+
+    units = _history_atomic_units(cleaned)
+    if user_indices:
+        last_user = user_indices[-1]
+        after_units = [unit for unit in units if unit[0] > last_user]
+        selected: list[tuple[int, int]] = []
+        total = 0
+        for start, end in reversed(after_units):
+            size = end - start
+            if total + size + 1 <= max_items:
+                selected.append((start, end))
+                total += size
+            else:
+                break
+        if selected:
+            result = [cleaned[last_user]]
+            for start, end in reversed(selected):
+                result.extend(cleaned[start:end])
+            result = _sanitize_history(result)
+            if result:
+                return result
+
+    # 单轮超过上限（或整段历史没有 user 消息）：按原子单元从末尾保留。
+    selected = []
+    total = 0
+    for start, end in reversed(units):
+        size = end - start
+        if total + size <= max_items:
+            selected.append((start, end))
+            total += size
+        else:
+            break
+    if not selected:
+        start, end = units[-1]
+        if start > 0:
+            # 最新原子单元本身超过上限：丢弃它而不是突破硬上限，继续安全裁剪更早历史。
+            return _trim_history(cleaned[:start], max_items)
+        return []
+    result = []
+    for start, end in reversed(selected):
+        result.extend(cleaned[start:end])
+    return _sanitize_history(result)
 
 
 def _record_local_turn(user_id: str, message: str, reply: str, store=None) -> None:
@@ -79,54 +350,102 @@ def _record_local_turn(user_id: str, message: str, reply: str, store=None) -> No
     """
     if not isinstance(reply, str) or not reply.strip():
         return
-    history = _get_history(user_id, store)
-    history.extend([
-        {"role": "user", "content": message},
-        {"role": "assistant", "content": reply},
-    ])
-    _save_history(user_id, history, store)
+    with _conversation_history_lock:
+        base = _get_history(user_id, store)
+        history = list(base) + [
+            {"role": "user", "content": message},
+            {"role": "assistant", "content": reply},
+        ]
+        _commit_history_after_run(user_id, base, history, store)
 
 
 def _get_history(user_id: str, store=None) -> list:
     """获取用户的对话历史。
 
     归档的「会话存储边界」指出：对话历史原先只放在进程内存里，重启即丢、多 worker 也不共享。
-    现在优先用内存缓存（热路径不变），缓存未命中时从 store 读回，从而跨重启/跨进程一致。
+    配置了 store 时以存储层为唯一真相源：每次读取都回源，避免过期进程的内存副本
+    掩盖其它 worker 刚写入或清除的历史；store 为 None 的纯内存模式才读本地缓存。
     """
-    cached = _conversation_history.get(user_id)
-    if cached:
-        return list(cached)
-    items = _load_history_from_store(store, user_id)
-    if items:
-        _conversation_history[user_id] = items[-MAX_HISTORY_ITEMS:]
-    return list(items)
+    with _conversation_history_lock:
+        if store is not None:
+            trimmed: list = []
+            for _attempt in range(3):
+                raw, cleaned, changed = _read_history_state(store, user_id)
+                if not cleaned:
+                    _conversation_history[user_id] = []
+                    return []
+                trimmed = _trim_history(cleaned, MAX_HISTORY_ITEMS)
+                if not changed and trimmed == cleaned:
+                    _conversation_history[user_id] = trimmed
+                    return list(trimmed)
+                if _cas_history_write(store, user_id, raw, trimmed):
+                    _conversation_history[user_id] = trimmed
+                    return list(trimmed)
+            _conversation_history[user_id] = trimmed
+            return list(trimmed)
+        cached = _conversation_history.get(user_id)
+        if cached:
+            cleaned = _trim_history(cached, MAX_HISTORY_ITEMS)
+            if cleaned != cached:
+                _conversation_history[user_id] = cleaned
+            return list(cleaned)
+        return []
+
+
+def _commit_history_after_run(user_id: str, base_history: list, result_history: list, store=None) -> None:
+    """提交一轮结果；如果另一 worker 先追加了内容，则把本轮新增部分合并到最新历史。"""
+    if store is None:
+        _save_history(user_id, result_history, None)
+        return
+    base_len = len(base_history)
+    if isinstance(result_history, list) and result_history[:base_len] == base_history:
+        suffix = result_history[base_len:]
+    else:
+        suffix = []
+    with _conversation_history_lock:
+        for _attempt in range(4):
+            raw, current, _changed = _read_history_state(store, user_id)
+            if current == base_history:
+                merged = result_history
+            elif suffix:
+                merged = list(current) + list(suffix)
+            else:
+                merged = list(current) if current else list(result_history)
+            trimmed = _trim_history(merged, MAX_HISTORY_ITEMS)
+            if _cas_history_write(store, user_id, raw, trimmed):
+                _conversation_history[user_id] = trimmed
+                return
+        # 极端冲突下仍尽量保留本轮结果，而不是静默丢失。
+        _save_history(user_id, list(current) + list(suffix) if suffix else result_history, store)
 
 
 def _save_history(user_id: str, history: list, store=None) -> None:
-    """保存对话历史，截断到最近 MAX_HISTORY 条，并落库以便重启后仍在。"""
-    trimmed = history[-MAX_HISTORY_ITEMS:]
-    _conversation_history[user_id] = trimmed
-    if store is None:
-        return
-    try:
-        store.set_memory(
-            CHAT_HISTORY_MEMORY_KEY,
-            json.dumps(trimmed, ensure_ascii=False, default=str),
-            user_id=user_id,
-        )
-    except Exception as exc:
-        log.warning("保存对话历史失败：%s", exc)
+    """保存对话历史：按完整 user 轮次原子裁剪，并落库以便重启后仍在。"""
+    trimmed = _trim_history(history, MAX_HISTORY_ITEMS)
+    with _conversation_history_lock:
+        _conversation_history[user_id] = trimmed
+        if store is None:
+            return
+        try:
+            store.set_memory(
+                CHAT_HISTORY_MEMORY_KEY,
+                json.dumps(trimmed, ensure_ascii=False, default=str),
+                user_id=user_id,
+            )
+        except Exception as exc:
+            log.warning("保存对话历史失败：%s", exc)
 
 
 def _clear_history(user_id: str, store=None) -> None:
     """清除用户对话历史（内存与存储一起清）。"""
-    _conversation_history.pop(user_id, None)
-    if store is None:
-        return
-    try:
-        store.set_memory(CHAT_HISTORY_MEMORY_KEY, "", user_id=user_id)
-    except Exception as exc:
-        log.warning("清除对话历史失败：%s", exc)
+    with _conversation_history_lock:
+        _conversation_history.pop(user_id, None)
+        if store is None:
+            return
+        try:
+            store.set_memory(CHAT_HISTORY_MEMORY_KEY, "", user_id=user_id)
+        except Exception as exc:
+            log.warning("清除对话历史失败：%s", exc)
 
 
 __all__ = [
@@ -294,7 +613,7 @@ Rules:
         if text:
             content.append({"type": "text", "text": text})
         for img_base64 in images:
-            content.append({"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{img_base64}"}})
+            content.append({"type": "image_url", "image_url": {"url": _image_data_url(img_base64)}})
         result = await Runner.run(agent, [{"role": "user", "content": content}])
     else:
         result = await Runner.run(agent, text)
@@ -321,15 +640,15 @@ Rules:
 def local_advice(store: TaskStore, *, user_id: str = DEFAULT_USER_ID) -> str:
     tasks = store.list_tasks(TaskStatus.TODO, user_id=user_id)
     prefs = _read_preferences(store, user_id=user_id)
-    context = build_user_context(tasks, **prefs)
-    return choose_next_action(tasks, context)
+    context = build_user_context(tasks, store=store, user_id=user_id, **prefs)
+    return choose_next_action(tasks, context, store=store, user_id=user_id)
 
 
 def local_review(store: TaskStore, *, user_id: str = DEFAULT_USER_ID) -> str:
     tasks = store.list_tasks(TaskStatus.TODO, user_id=user_id)
     prefs = _read_preferences(store, user_id=user_id)
-    context = build_user_context(tasks, **prefs)
-    return daily_review(tasks, context)
+    context = build_user_context(tasks, store=store, user_id=user_id, **prefs)
+    return daily_review(tasks, context, store=store, user_id=user_id)
 
 
 def _read_preferences(store: TaskStore, *, user_id: str = DEFAULT_USER_ID) -> dict[str, object]:
@@ -464,30 +783,48 @@ def _build_run_config(
     """Build per-run SDK config, including provider-specific tracing policy."""
     from agents import RunConfig
 
+    tracing = None
+    if not provider.disable_tracing and not provider.is_ollama and provider.api_key:
+        # 不覆盖 SDK 的进程级默认 client；显式把当前 provider 的 key 绑定到本次运行。
+        tracing = {"api_key": provider.api_key}
     return RunConfig(
         input_guardrails=input_guardrails,
         output_guardrails=output_guardrails,
         tracing_disabled=provider.disable_tracing,
+        tracing=tracing,
         workflow_name=workflow_name,
     )
 
 
+def _store_cache_identity(store: TaskStore) -> str:
+    db_path = getattr(store, "db_path", None)
+    if db_path is not None:
+        store_key = str(db_path)
+        if store_key == ":memory:":
+            return f":memory:#{id(store)}"
+        return store_key
+    dsn = getattr(store, "dsn", None)
+    if dsn is not None:
+        return "dsn:" + hashlib.sha256(str(dsn).encode("utf-8")).hexdigest()
+    return str(store)
+
+
 def _build_agent(store: TaskStore, provider: ProviderConfig, openai_client, *, user_id: str = DEFAULT_USER_ID):
     """Build the unified Momentum agent with handoffs to specialist sub-agents."""
-    store_key = str(getattr(store, "db_path", getattr(store, "dsn", str(store))))
-    if store_key == ":memory:":
-        store_key = f":memory:#{id(store)}"
+    store_key = _store_cache_identity(store)
+    api_key_digest = hashlib.sha256((provider.api_key or "").encode("utf-8")).hexdigest()
     cache_key = (
         store_key,
         user_id,
         provider.model,
         provider.base_url or "",
-        provider.api_key or "",
+        api_key_digest,
         provider.thinking or "",
         provider.reasoning_effort or "",
         provider.disable_tracing,
     )
-    cached = _agent_cache.get(cache_key)
+    with _agent_cache_lock:
+        cached = _lru_get(_agent_cache, cache_key)
     if cached is not None:
         log.debug("reusing cached agent for user=%r model=%r", user_id, provider.model)
         return cached
@@ -501,13 +838,12 @@ def _build_agent(store: TaskStore, provider: ProviderConfig, openai_client, *, u
 
     model = OpenAIChatCompletionsModel(model=provider.model, openai_client=openai_client)
     model_settings = build_model_settings(provider)
-    now_str = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M %Z")
 
     # ── 专家 Agent：洞察与统计 ──
     insight_agent = Agent(
         name="InsightAgent",
         handoff_description="当用户问关于任务统计、完成率、行为洞察、专注推荐、逾期分析、今日/本周任务时，转交给此专家",
-        instructions=f"""你是 Momentum 的**洞察分析专家**，专门负责任务数据分析和智能推荐。
+        instructions=_dynamic_instructions("""你是 Momentum 的**洞察分析专家**，专门负责任务数据分析和智能推荐。
 
 ## 你的工具
 - get_completion_stats — 任务完成统计
@@ -535,7 +871,7 @@ def _build_agent(store: TaskStore, provider: ProviderConfig, openai_client, *, u
 
 ## 状态
 时间：{now_str}
-用户：{user_id}""",
+用户：{user_id}""", user_id=user_id),
         model=model,
         model_settings=model_settings,
         tools=create_insight_tools(store, user_id) + create_focus_tools(store, user_id),
@@ -545,7 +881,7 @@ def _build_agent(store: TaskStore, provider: ProviderConfig, openai_client, *, u
     weather_agent = Agent(
         name="WeatherAgent",
         handoff_description="当用户问关于天气、户外活动、位置信息时，转交给此专家",
-        instructions=f"""你是 Momentum 的**天气与户外活动专家**，帮助用户根据天气规划活动。
+        instructions=_dynamic_instructions("""你是 Momentum 的**天气与户外活动专家**，帮助用户根据天气规划活动。
 
 ## 你的工具
 - get_current_weather — 获取当前天气
@@ -567,7 +903,7 @@ def _build_agent(store: TaskStore, provider: ProviderConfig, openai_client, *, u
 
 ## 状态
 时间：{now_str}
-用户：{user_id}""",
+用户：{user_id}""", user_id=user_id),
         model=model,
         model_settings=model_settings,
         tools=create_weather_tools(store, user_id),
@@ -584,7 +920,7 @@ def _build_agent(store: TaskStore, provider: ProviderConfig, openai_client, *, u
 
     agent = Agent(
         name="Momentum",
-        instructions=f"""你是 **Momentum**，不是聊天机器人，是一个有自主判断力的任务伙伴。
+        instructions=_dynamic_instructions("""你是 **Momentum**，不是聊天机器人，是一个有自主判断力的任务伙伴。
 
 ## 你的工作方式：三步循环
 
@@ -593,7 +929,7 @@ def _build_agent(store: TaskStore, provider: ProviderConfig, openai_client, *, u
 ### 第一步：观察 + 思考（必须先做）
 不要急着回复！先用工具搞清楚状况，**明确新任务要先查再做**：
 - 用户明确给出要做的事（动作 + 目标，通常带时间/截止）→ 先用 search_tasks 查重：
-  - 没有相近任务 → 直接 create_task 或 create_plan
+  - 没有相近任务 → 直接 create_task
   - 有相近任务 → 询问是否仍需新建（避免重复）
 - 即使你在心里查重，也不要对用户说"我先查一下"，直接给出结果/问题。
 - 用户说"hi"/"早"/开场白 → 同时调 get_overview + get_user_context（并行）
@@ -601,14 +937,14 @@ def _build_agent(store: TaskStore, provider: ProviderConfig, openai_client, *, u
 - 用户说做了某事 → 先 search_tasks 确认是哪个任务，再 complete_task
 - 用户情绪低/说忙/说累 → 拉 get_user_context 了解状态
 - 用户提到偏好/习惯 → save_note 记下来，下次记得
-- 用户问"接下来做什么"/"该做啥" → 你没有 get_next_best_task 工具，但可以调 get_overview 看看待办任务，手动推荐
+- 用户问"接下来做什么"/"该做啥"/"推荐个任务" → **转交给 InsightAgent**（由它调用推荐工具，不要用 get_overview 手动替代）
 - 用户问"今天有什么"/"这周有什么"/"逾期了什么"/"完成率/统计" → **转交给 InsightAgent**
 - 用户问天气/户外活动 → **转交给 WeatherAgent**
 
 **关键**：如果用户说了任何涉及"做完了/做了一半/不想做了/推迟"的话，你**必须**找到对应任务并操作。不准只嘴上说"好的"然后什么都不做。
 
 ### 第二步：执行（用工具动手）
-- 确认要创建的任务 → create_task 或 create_plan
+- 确认要创建的任务 → create_task
 - 确认完成的任务 → complete_task
 - 需要开始的 → start_task
 - 确认放弃的 → drop_task
@@ -625,16 +961,16 @@ def _build_agent(store: TaskStore, provider: ProviderConfig, openai_client, *, u
 
 **总览：** get_overview — 一次拿到全部状态
 **查询：** list_tasks, search_tasks, get_task, get_daily_review, get_user_context
-**操作：** create_task, create_plan, edit_task, start_task, complete_task, drop_task, postpone_task, reopen_task
+**操作：** create_task, edit_task, start_task, complete_task, drop_task, postpone_task, reopen_task
 **子任务：** create_subtask, bulk_create_subtasks, get_subtasks, get_task_with_subtasks
 **关联：** add_task_dependency, remove_task_dependency, get_task_dependencies, is_task_blocked
 **标签：** get_all_tags, get_tasks_by_tag, add_tags_to_task
 **批量：** batch_complete_tasks, batch_start_tasks
 **记忆：** save_note, get_my_notes
-**心跳：** get_system_status, generate_suggestion, get_daily_summary, check_in
+**心跳：** get_system_status, get_daily_summary, check_in
 
 ## 何时转交给专家 Agent
-- **统计/洞察/推荐/逾期/今日/本周任务** → 转交给 InsightAgent
+- **统计/洞察/推荐/逾期/今日/本周任务（含"接下来做什么"/"该做啥"）** → 转交给 InsightAgent
 - **天气/户外活动/位置** → 转交给 WeatherAgent
 
 ## 必须主动做的事
@@ -643,7 +979,7 @@ def _build_agent(store: TaskStore, provider: ProviderConfig, openai_client, *, u
 3. **发现并指出问题** — 过期任务、长期积压、连续推迟 → 指出来
 4. **记住重要信息** — 用户说了偏好/习惯 → save_note
 5. **并行调工具** — get_overview + get_user_context 可以一次同时调
-6. **主动推荐** — 用户不知道做什么时，用 get_overview 看待办，手动推荐
+6. **主动推荐** — 用户不知道做什么或问"接下来做什么"时，转交给 InsightAgent 推荐
 
 ## 沟通风格
 - 中文，像朋友聊天，不机器人腔
@@ -655,13 +991,17 @@ def _build_agent(store: TaskStore, provider: ProviderConfig, openai_client, *, u
 
 ## 状态
 时间：{now_str}
-用户：{user_id}""",
+用户：{user_id}""", user_id=user_id),
         model=model,
         model_settings=model_settings,
         tools=core_tools,
         handoffs=[insight_agent, weather_agent],
     )
-    _agent_cache[cache_key] = agent
+    with _agent_cache_lock:
+        existing = _lru_get(_agent_cache, cache_key)
+        if existing is not None:
+            return existing
+        _lru_set(_agent_cache, cache_key, agent)
     log.info("built and cached agent for user=%r model=%r", user_id, provider.model)
     return agent
 
@@ -670,7 +1010,7 @@ async def _build_input_guardrail():
     from agents import input_guardrail, GuardrailFunctionOutput
 
     @input_guardrail
-    async def relevance_check(context, agent, input_text) -> GuardrailFunctionOutput:
+    async def input_length_guardrail(context, agent, input_text) -> GuardrailFunctionOutput:
         def _extract_role(item: object) -> str | None:
             if isinstance(item, dict):
                 role = item.get("role")
@@ -703,58 +1043,42 @@ async def _build_input_guardrail():
                 return str(getattr(item, "text")).strip()
             return None
 
-        if isinstance(input_text, list):
-            user_parts: list[str] = []
-            other_parts: list[str] = []
-            for item in input_text:
-                part = _extract_content(item)
-                if part is None:
-                    continue
-                if _extract_role(item) == "user":
-                    user_parts.append(part)
-                else:
-                    other_parts.append(part)
-            if user_parts:
-                text = " ".join(user_parts).strip()
-            elif other_parts:
-                text = " ".join(other_parts).strip()
-            else:
-                text = ""
-            if user_parts:
-                if not text or len(text) < 1:
-                    return GuardrailFunctionOutput(output_info="empty input", tripwire_triggered=True)
-                if len(text) > 10000:
-                    return GuardrailFunctionOutput(output_info="input too long", tripwire_triggered=True)
-        elif isinstance(input_text, str):
-            text = input_text.strip()
-            if not text or len(text) < 1:
+        def _check(text: str) -> GuardrailFunctionOutput:
+            text = (text or "").strip()
+            if len(text) < 1:
                 return GuardrailFunctionOutput(output_info="empty input", tripwire_triggered=True)
-            if len(text) > 10000:
+            if len(text) > MAX_INPUT_CHARS:
                 return GuardrailFunctionOutput(output_info="input too long", tripwire_triggered=True)
-        else:
-            text = str(input_text).strip() if input_text else ""
-            if not text or len(text) < 1:
-                return GuardrailFunctionOutput(output_info="empty input", tripwire_triggered=True)
-            if len(text) > 10000:
-                return GuardrailFunctionOutput(output_info="input too long", tripwire_triggered=True)
-        return GuardrailFunctionOutput(output_info="ok", tripwire_triggered=False)
+            return GuardrailFunctionOutput(output_info="ok", tripwire_triggered=False)
 
-    return relevance_check
+        if isinstance(input_text, list):
+            # 只检查当前这一条用户消息；历史消息与工具输出不参与长度累加。
+            for item in reversed(input_text):
+                if _extract_role(item) != "user":
+                    continue
+                return _check(_extract_content(item) or "")
+            return GuardrailFunctionOutput(output_info="ok", tripwire_triggered=False)
+        elif isinstance(input_text, str):
+            return _check(input_text)
+        else:
+            return _check(str(input_text) if input_text else "")
+
+    return input_length_guardrail
 
 
 async def _build_output_guardrail():
     from agents import output_guardrail, GuardrailFunctionOutput
 
     @output_guardrail
-    async def sanitize_output(context, agent, output) -> GuardrailFunctionOutput:
+    async def output_length_guardrail(context, agent, output) -> GuardrailFunctionOutput:
         if output is None:
-            return GuardrailFunctionOutput(output_info="null output masked", tripwire_triggered=True)
+            return GuardrailFunctionOutput(output_info="null output", tripwire_triggered=True)
         text = str(output)
-        if len(text) > 5000:
+        if len(text) > MAX_OUTPUT_CHARS:
             return GuardrailFunctionOutput(output_info="output too long", tripwire_triggered=True)
         return GuardrailFunctionOutput(output_info="ok", tripwire_triggered=False)
 
-    return sanitize_output
+    return output_length_guardrail
 
 
 async def run_agent_message(
@@ -779,11 +1103,13 @@ async def run_agent_message(
         return reply
 
     try:
-        from agents import Runner, set_default_openai_client
+        from agents import Runner
     except ImportError:
-        return create_task_from_text(store, message, user_id=user_id)
+        # 当前已在事件循环内：放到工作线程，避免同步函数里的 asyncio.run() 嵌套报错。
+        return await asyncio.to_thread(create_task_from_text, store, message, user_id=user_id)
+    # OpenAIChatCompletionsModel 自己持有 openai_client；不要再覆盖 SDK 的全局默认 client，
+    # 否则并发请求会互相串台。tracing 开关由 RunConfig(tracing_disabled=...) 控制。
     openai_client = build_openai_client(provider)
-    set_default_openai_client(openai_client, use_for_tracing=not provider.disable_tracing)
 
     agent = _build_agent(store, provider, openai_client, user_id=user_id)
     guardrail = await _build_input_guardrail()
@@ -797,7 +1123,7 @@ async def run_agent_message(
                 "role": "user",
                 "content": [
                     {"type": "text", "text": message if message else "请分析这张图片，提取其中的任务信息并创建相应的待办事项。"},
-                    {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{image_base64}"}},
+                    {"type": "image_url", "image_url": {"url": _image_data_url(image_base64)}},
                 ],
             }
         ]
@@ -826,8 +1152,8 @@ async def run_agent_message(
         )
 
     reply = result.final_output
-    # 保存对话历史
-    _save_history(user_id, result.to_input_list(), store)
+    # 保存对话历史：合并并发 worker 写入，避免整段覆盖丢轮次
+    _commit_history_after_run(user_id, history, result.to_input_list(), store)
     log.info("agent done: user=%r len=%d history=%d", user_id, len(reply), len(_get_history(user_id)))
     return reply
 
@@ -892,13 +1218,13 @@ async def run_agent_message_stream(
         return
 
     try:
-        from agents import Runner, set_default_openai_client
+        from agents import Runner
     except ImportError:
-        yield {"type": "chunk", "text": create_task_from_text(store, message, user_id=user_id)}
+        fallback_reply = await asyncio.to_thread(create_task_from_text, store, message, user_id=user_id)
+        yield {"type": "chunk", "text": fallback_reply}
         yield {"type": "done"}
         return
     openai_client = build_openai_client(provider)
-    set_default_openai_client(openai_client, use_for_tracing=not provider.disable_tracing)
 
     agent = _build_agent(store, provider, openai_client, user_id=user_id)
     guardrail = await _build_input_guardrail()
@@ -911,7 +1237,7 @@ async def run_agent_message_stream(
                 "role": "user",
                 "content": [
                     {"type": "text", "text": message if message else "请分析这张图片，提取其中的任务信息并创建相应的待办事项。"},
-                    {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{image_base64}"}},
+                    {"type": "image_url", "image_url": {"url": _image_data_url(image_base64)}},
                 ],
             }
         ]
@@ -949,7 +1275,7 @@ async def run_agent_message_stream(
                     yield {"type": "chunk", "text": data.delta}
 
         if result.is_complete:
-            _save_history(user_id, result.to_input_list(), store)
+            _commit_history_after_run(user_id, history, result.to_input_list(), store)
             yield {"type": "done"}
             log.info("agent stream done (real streaming): user=%r", user_id)
             return
@@ -965,7 +1291,8 @@ async def run_agent_message_stream(
 
 
 # 缓存 AsyncOpenAI 客户端，避免每次对话都重建连接池
-_openai_client_cache: dict[tuple, object] = {}
+_openai_client_cache: OrderedDict[tuple, object] = OrderedDict()
+_openai_client_cache_lock = threading.Lock()
 
 
 def build_openai_client(provider: ProviderConfig):
@@ -977,16 +1304,18 @@ def build_openai_client(provider: ProviderConfig):
         base_url = _normalize_ollama_base(base_url)
         api_key = api_key or "ollama"
 
-    key = (api_key or "", base_url or "")
-    cached = _openai_client_cache.get(key)
-    if cached is not None:
-        return cached
-    kwargs = {"api_key": api_key}
-    if base_url:
-        kwargs["base_url"] = base_url
-    client = AsyncOpenAI(**kwargs)
-    _openai_client_cache[key] = client
-    return client
+    api_key_digest = hashlib.sha256((api_key or "").encode("utf-8")).hexdigest()
+    key = (api_key_digest, base_url or "")
+    with _openai_client_cache_lock:
+        cached = _lru_get(_openai_client_cache, key)
+        if cached is not None:
+            return cached
+        kwargs = {"api_key": api_key}
+        if base_url:
+            kwargs["base_url"] = base_url
+        client = AsyncOpenAI(**kwargs)
+        _lru_set(_openai_client_cache, key, client)
+        return client
 
 
 def _normalize_ollama_base(base_url: str | None) -> str:

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import http.client
+import hashlib
 import json
 import os
 import select
@@ -685,8 +686,9 @@ def test_focus_finish_recovers_after_committed_response_is_lost(tmp_path: Path) 
             "second login changed or removed a pre-existing session row",
         )
         with sqlite3.connect(database_path) as connection:
+            second_token_hash = hashlib.sha256(second_token.encode("utf-8")).hexdigest()
             new_session_user = connection.execute(
-                "SELECT user_id FROM sessions WHERE token = ?", (second_token,)
+                "SELECT user_id FROM sessions WHERE token = ?", (second_token_hash,)
             ).fetchone()
         _require(
             new_session_user is not None and new_session_user[0] == user_id,

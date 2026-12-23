@@ -74,6 +74,7 @@ class UserContext:
     energy: str
     available_minutes_today: int
     recent_pattern: str
+    blocked_task_ids: frozenset[int] = frozenset()
 
 
 class ParsedTaskOutput(BaseModel):

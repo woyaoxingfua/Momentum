@@ -103,13 +103,9 @@ def _to_mcp_tool(ft) -> "Any":
     )
 
 
-async def _invoke_function_tool(ft, arguments: dict) -> str:
-    """用最小上下文调用现有 FunctionTool，隔离 agents SDK 细节。
-
-    如果 SDK 版本升级导致 ToolContext 构造方式变化，只需修改此函数。
-    """
+def _build_tool_invocation(ft, arguments: dict) -> tuple[Any, str]:
     from agents import RunContextWrapper
-    from agents.tool import ToolContext, invoke_function_tool
+    from agents.tool import ToolContext
 
     args_str = json.dumps(arguments, ensure_ascii=False) if arguments else "{}"
     wrapper = RunContextWrapper(context=None)
@@ -119,6 +115,18 @@ async def _invoke_function_tool(ft, arguments: dict) -> str:
         tool_call_id="mcp",
         tool_arguments=args_str,
     )
+    return ctx, args_str
+
+
+async def _invoke_function_tool(ft, arguments: dict) -> str:
+    """用最小上下文调用现有 FunctionTool，隔离 agents SDK 细节。
+
+    SDK 调用与同步工具函数在独立线程中执行（SDK 自身也会对同步工具体使用
+    asyncio.to_thread），这里把同步的上下文构造也显式移出 MCP 事件循环。
+    """
+    from agents.tool import invoke_function_tool
+
+    ctx, args_str = await asyncio.to_thread(_build_tool_invocation, ft, arguments)
     result = await invoke_function_tool(function_tool=ft, context=ctx, arguments=args_str)
     return result if isinstance(result, str) else json.dumps(result, ensure_ascii=False, default=str)
 
@@ -154,12 +162,19 @@ def create_mcp_server(store, user_id: str, *, instructions: str | None = None):
     async def call_tool(name: str, arguments: dict | None):
         ft = tool_map.get(name)
         if ft is None:
-            return [types.TextContent(type="text", text=f"未知工具：{name}")]
+            return types.CallToolResult(
+                content=[types.TextContent(type="text", text=f"未知工具：{name}")],
+                isError=True,
+            )
         try:
             result = await _invoke_function_tool(ft, arguments or {})
         except Exception as exc:
             log.warning("tool %s failed: %s", name, exc)
-            return [types.TextContent(type="text", text=f"工具 {name} 执行出错：{exc}")]
+            # 对外只给可行动的通用提示，不把内部异常类型/堆栈/路径泄漏给 MCP 调用方。
+            return types.CallToolResult(
+                content=[types.TextContent(type="text", text=f"工具 {name} 执行失败，请稍后重试。")],
+                isError=True,
+            )
 
         # 如果结果是 JSON 字符串，保留原文返回（LLM 可直接解析）
         text = result if isinstance(result, str) else json.dumps(result, ensure_ascii=False, default=str)
@@ -195,6 +210,17 @@ def _configured_api_key() -> str | None:
     return _normalize_api_key(os.environ.get("MOMENTUM_MCP_API_KEY"))
 
 
+def _no_auth_explicitly_allowed() -> bool:
+    for name in (
+        "MOMENTUM_MCP_ALLOW_NO_AUTH",
+        "MOMENTUM_MCP_ALLOW_UNAUTHENTICATED",
+        "MOMENTUM_ALLOW_NO_AUTH",
+    ):
+        if os.environ.get(name, "").strip().lower() in {"1", "true", "yes", "on"}:
+            return True
+    return False
+
+
 def _is_loopback_host(host: str) -> bool:
     normalized = str(host or "").strip().lower()
     if normalized.startswith("[") and normalized.endswith("]"):
@@ -220,11 +246,17 @@ def validate_mcp_transport_security(transport: str, host: str) -> None:
     )
 
 
-def _check_api_key(api_key: str | None, *, expected: str | None = None) -> bool:
-    """Compare Bearer tokens in constant time; no-key mode is for local use only."""
+def _check_api_key(
+    api_key: str | None,
+    *,
+    expected: str | None = None,
+    allow_unauthenticated: bool = False,
+    allow_no_auth: bool = False,
+) -> bool:
+    """Compare Bearer tokens in constant time; no-key mode requires explicit allow."""
     expected = _normalize_api_key(expected) or _configured_api_key()
     if expected is None:
-        return True
+        return bool(allow_unauthenticated or allow_no_auth or _no_auth_explicitly_allowed())
     return bool(api_key) and hmac.compare_digest(
         api_key.encode("utf-8"), expected.encode("utf-8")
     )
@@ -246,7 +278,7 @@ def _scope_headers(scope) -> dict[str, str]:
     }
 
 
-def create_streamable_http_app(server, *, api_key: str | None = None):
+def create_streamable_http_app(server, *, api_key: str | None = None, allow_unauthenticated: bool = False):
     """创建 MCP Streamable HTTP ASGI app（/mcp），兼容 mcp SDK 1.x。"""
     from contextlib import asynccontextmanager
 
@@ -255,6 +287,7 @@ def create_streamable_http_app(server, *, api_key: str | None = None):
     from starlette.responses import JSONResponse
 
     expected_api_key = _normalize_api_key(api_key) or _configured_api_key()
+    no_auth_allowed = bool(allow_unauthenticated) or _no_auth_explicitly_allowed()
     session_manager = StreamableHTTPSessionManager(app=server)
 
     @asynccontextmanager
@@ -273,6 +306,10 @@ def create_streamable_http_app(server, *, api_key: str | None = None):
                     response = JSONResponse({"error": "无效或缺失的 API Key"}, status_code=401)
                     await response(scope, receive, send)
                     return
+            elif not no_auth_allowed:
+                response = JSONResponse({"error": "未配置 API Key，且未显式允许无鉴权访问"}, status_code=401)
+                await response(scope, receive, send)
+                return
             await session_manager.handle_request(scope, receive, send)
             return
         await starlette_app(scope, receive, send)
@@ -294,7 +331,11 @@ async def run_streamable_http(
     store = create_task_store(database_url)
     server = create_mcp_server(store, user_id)
     api_key = _configured_api_key()
-    app = create_streamable_http_app(server, api_key=api_key)
+    app = create_streamable_http_app(
+        server,
+        api_key=api_key,
+        allow_unauthenticated=_is_loopback_host(host),
+    )
     require_auth = bool(api_key)
     log.info(
         "starting MCP Streamable HTTP server: http://%s:%s/mcp user=%r auth=%s",
@@ -304,7 +345,7 @@ async def run_streamable_http(
     await uvicorn.Server(config).serve()
 
 
-def create_sse_app(server, *, api_key: str | None = None):
+def create_sse_app(server, *, api_key: str | None = None, allow_unauthenticated: bool = False):
     """Create the legacy SSE app with identical Bearer checks on connect and messages."""
     from mcp.server.sse import SseServerTransport
     from starlette.applications import Starlette
@@ -313,6 +354,7 @@ def create_sse_app(server, *, api_key: str | None = None):
     from starlette.routing import Mount, Route
 
     expected_api_key = _normalize_api_key(api_key) or _configured_api_key()
+    no_auth_allowed = bool(allow_unauthenticated) or _no_auth_explicitly_allowed()
     init_opts = server.create_initialization_options()
     sse_transport = SseServerTransport("/messages/")
 
@@ -321,6 +363,8 @@ def create_sse_app(server, *, api_key: str | None = None):
             token = _bearer_token(request.headers.get("authorization"))
             if not _check_api_key(token, expected=expected_api_key):
                 return JSONResponse({"error": "无效或缺失的 API Key"}, status_code=401)
+        elif not no_auth_allowed:
+            return JSONResponse({"error": "未配置 API Key，且未显式允许无鉴权访问"}, status_code=401)
         async with sse_transport.connect_sse(request.scope, request.receive, request._send) as (read, write):
             await server.run(read, write, init_opts)
         return Response()
@@ -332,6 +376,10 @@ def create_sse_app(server, *, api_key: str | None = None):
                 response = JSONResponse({"error": "无效或缺失的 API Key"}, status_code=401)
                 await response(scope, receive, send)
                 return
+        elif not no_auth_allowed:
+            response = JSONResponse({"error": "未配置 API Key，且未显式允许无鉴权访问"}, status_code=401)
+            await response(scope, receive, send)
+            return
         await sse_transport.handle_post_message(scope, receive, send)
 
     return Starlette(
@@ -357,7 +405,7 @@ async def run_sse(
     store = create_task_store(database_url)
     server = create_mcp_server(store, user_id)
     api_key = _configured_api_key()
-    app = create_sse_app(server, api_key=api_key)
+    app = create_sse_app(server, api_key=api_key, allow_unauthenticated=_is_loopback_host(host))
 
     log.info("starting legacy MCP SSE server: http://%s:%s/sse user=%r auth=%s", host, port, user_id, bool(api_key))
     config = uvicorn.Config(app, host=host, port=port, log_level="info", access_log=False)

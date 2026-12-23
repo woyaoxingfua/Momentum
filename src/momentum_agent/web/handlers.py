@@ -2,24 +2,36 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import hashlib
+import http.client
+import ipaddress
 import json
+import os
+import socket
+import ssl
+import threading
 import time
+import urllib.error
+import urllib.request
 from http import HTTPStatus
 from importlib.resources import files
 from typing import TYPE_CHECKING
 from urllib.parse import parse_qs, urlsplit
 
+from .utils import header_value, parse_bearer_token
+
 if TYPE_CHECKING:
     from .server import MomentumHandler
 
 _login_attempts: dict[str, tuple[int, float, float]] = {}
+_login_attempts_lock = threading.RLock()
 MAX_LOGIN_ATTEMPTS = 5
 LOGIN_LOCKOUT_SECONDS = 300
 MAX_TRACKED_LOGIN_CLIENTS = 4096
 
 
-def _prune_login_attempts(now: float) -> None:
+def _prune_login_attempts_locked(now: float) -> None:
     """清理登录失败记录。
 
     以前这个字典只增不减：任何一次失败登录都会留下一个 IP 条目，
@@ -36,7 +48,12 @@ def _prune_login_attempts(now: float) -> None:
             _login_attempts.pop(client_ip, None)
 
 
-def _login_attempt_state(client_ip: str, now: float) -> tuple[int, float]:
+def _prune_login_attempts(now: float) -> None:
+    with _login_attempts_lock:
+        _prune_login_attempts_locked(now)
+
+
+def _login_attempt_state_locked(client_ip: str, now: float) -> tuple[int, float]:
     raw = _login_attempts.get(client_ip)
     if raw is None:
         return 0, 0.0
@@ -47,11 +64,84 @@ def _login_attempt_state(client_ip: str, now: float) -> tuple[int, float]:
     return attempts, lockout_until
 
 
-def _record_login_failure(client_ip: str, attempts: int, now: float) -> None:
+def _login_attempt_state(client_ip: str, now: float) -> tuple[int, float]:
+    with _login_attempts_lock:
+        return _login_attempt_state_locked(client_ip, now)
+
+
+def _record_login_failure_locked(client_ip: str, attempts: int, now: float) -> None:
     next_attempts = attempts + 1
     lockout_until = now + LOGIN_LOCKOUT_SECONDS if next_attempts >= MAX_LOGIN_ATTEMPTS else 0.0
     _login_attempts[client_ip] = (next_attempts, lockout_until, now)
-    _prune_login_attempts(now)
+    _prune_login_attempts_locked(now)
+
+
+def _record_login_failure(client_ip: str, attempts: int, now: float) -> None:
+    with _login_attempts_lock:
+        _record_login_failure_locked(client_ip, attempts, now)
+
+
+def _trusted_proxy_networks() -> list:
+    raw = os.environ.get("MOMENTUM_TRUSTED_PROXIES") or os.environ.get("TRUSTED_PROXIES") or ""
+    networks = []
+    for item in raw.split(","):
+        text = item.strip()
+        if not text:
+            continue
+        try:
+            if "/" in text:
+                networks.append(ipaddress.ip_network(text, strict=False))
+            else:
+                address = ipaddress.ip_address(text)
+                networks.append(ipaddress.ip_network(f"{address}/{address.max_prefixlen}", strict=False))
+        except ValueError:
+            continue
+    return networks
+
+
+def _normalized_ip(value: str):
+    try:
+        address = ipaddress.ip_address(str(value).strip())
+    except ValueError:
+        return None
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
+        return address.ipv4_mapped
+    return address
+
+
+def _is_trusted_proxy(value: str, networks: list) -> bool:
+    address = _normalized_ip(value)
+    if address is None:
+        return False
+    for network in networks:
+        if address.version == network.version and address in network:
+            return True
+    return False
+
+
+def _client_ip(handler: MomentumHandler) -> str:
+    """登录限流客户端 IP：仅当对端属于显式配置的受信任代理时才读取转发头。"""
+    peer = handler.client_address[0] if getattr(handler, "client_address", None) else "unknown"
+    networks = _trusted_proxy_networks()
+    if not networks or not _is_trusted_proxy(str(peer), networks):
+        return str(peer)
+    headers = getattr(handler, "headers", None)
+    forwarded = header_value(headers, "X-Forwarded-For")
+    if forwarded:
+        candidates = [part.strip() for part in str(forwarded).split(",") if part.strip()]
+        for candidate in reversed(candidates):
+            address = _normalized_ip(candidate)
+            if address is None:
+                continue
+            if _is_trusted_proxy(str(address), networks):
+                continue
+            return str(address)
+    real_ip = header_value(headers, "X-Real-IP")
+    if real_ip:
+        address = _normalized_ip(str(real_ip))
+        if address is not None:
+            return str(address)
+    return str(peer)
 
 
 # ── 静态文件 ──────────────────────────────────────────────────────
@@ -80,7 +170,14 @@ def handle_list_tasks(handler: MomentumHandler, status: str, user_id: str, *, so
         daily_capacity = int(prefs.get("daily_capacity_minutes", "") or 45)
         work_start = prefs.get("working_hours_start") or "09:00"
         work_end = prefs.get("working_hours_end") or "18:00"
-        context = build_user_context(tasks, daily_capacity_minutes=daily_capacity, working_hours_start=work_start, working_hours_end=work_end)
+        context = build_user_context(
+            tasks,
+            store=handler.store,
+            user_id=user_id,
+            daily_capacity_minutes=daily_capacity,
+            working_hours_start=work_start,
+            working_hours_end=work_end,
+        )
         tasks = ranked_tasks(tasks, context)
     from .utils import task_to_json
     handler.send_json({"tasks": [task_to_json(t) for t in tasks]})
@@ -292,7 +389,7 @@ def handle_register(handler: MomentumHandler) -> None:
     payload = handler.read_json()
     user_id = str(payload.get("user_id", "")).strip()
     display_name = str(payload.get("display_name", "")).strip()
-    password = str(payload.get("password", "")).strip()
+    password = str(payload.get("password", ""))
     if not user_id or not password:
         handler.send_json({"error": "用户名和密码不能为空"}, HTTPStatus.BAD_REQUEST)
         return
@@ -310,9 +407,10 @@ def handle_register(handler: MomentumHandler) -> None:
 
 
 def handle_login(handler: MomentumHandler) -> None:
-    client_ip = handler.client_address[0] if handler.client_address else "unknown"
+    client_ip = _client_ip(handler)
     now = time.time()
-    attempts, lockout_until = _login_attempt_state(client_ip, now)
+    with _login_attempts_lock:
+        attempts, lockout_until = _login_attempt_state_locked(client_ip, now)
     if now < lockout_until:
         remaining = int(lockout_until - now)
         handler.send_json(
@@ -323,14 +421,17 @@ def handle_login(handler: MomentumHandler) -> None:
 
     payload = handler.read_json()
     user_id = str(payload.get("user_id", "")).strip()
-    password = str(payload.get("password", "")).strip()
+    password = str(payload.get("password", ""))
     if not user_id or not password:
         handler.send_json({"error": "用户名和密码不能为空"}, HTTPStatus.BAD_REQUEST)
         return
     token = handler.store.login_user(user_id, password)
     if not token:
-        _record_login_failure(client_ip, attempts, now)
-        _, lockout_until = _login_attempt_state(client_ip, now)
+        with _login_attempts_lock:
+            # 重新读取当前计数再递增，避免并发失败时丢失更新。
+            current_attempts, _ = _login_attempt_state_locked(client_ip, now)
+            _record_login_failure_locked(client_ip, current_attempts, now)
+            _, lockout_until = _login_attempt_state_locked(client_ip, now)
         if lockout_until > now:
             handler.send_json(
                 {"error": f"登录失败次数过多，请 {LOGIN_LOCKOUT_SECONDS} 秒后再试"},
@@ -339,12 +440,13 @@ def handle_login(handler: MomentumHandler) -> None:
         else:
             handler.send_json({"error": "用户名或密码错误"}, HTTPStatus.UNAUTHORIZED)
         return
-    _login_attempts.pop(client_ip, None)
+    with _login_attempts_lock:
+        _login_attempts.pop(client_ip, None)
     handler.send_json({"token": token, "user_id": user_id})
 
 
 def handle_logout(handler: MomentumHandler) -> None:
-    token = handler.headers.get("Authorization", "").replace("Bearer ", "")
+    token = parse_bearer_token(header_value(getattr(handler, "headers", None), "Authorization"))
     if token:
         handler.store.logout_user(token)
     handler.send_json({"message": "已登出"})
@@ -352,8 +454,8 @@ def handle_logout(handler: MomentumHandler) -> None:
 
 def handle_change_password(handler: MomentumHandler, user_id: str) -> None:
     payload = handler.read_json()
-    old_pw = str(payload.get("old_password", "")).strip()
-    new_pw = str(payload.get("new_password", "")).strip()
+    old_pw = str(payload.get("old_password", ""))
+    new_pw = str(payload.get("new_password", ""))
     if not old_pw or not new_pw:
         handler.send_json({"error": "请提供旧密码和新密码"}, HTTPStatus.BAD_REQUEST)
         return
@@ -453,7 +555,12 @@ def handle_advice(handler: MomentumHandler, user_id: str) -> None:
     open_tasks = [task for task in tasks if task.status in (TaskStatus.TODO, TaskStatus.DOING)]
     suggestion = None
     if open_tasks:
-        context = build_user_context(open_tasks, **_read_preferences(handler.store, user_id=user_id))
+        context = build_user_context(
+            open_tasks,
+            store=handler.store,
+            user_id=user_id,
+            **_read_preferences(handler.store, user_id=user_id),
+        )
         task = ranked_tasks(open_tasks, context)[0]
         suggestion = {
             "task_id": task.id,
@@ -569,29 +676,237 @@ def handle_provider(handler: MomentumHandler, user_id: str) -> None:
         handler.send_json({"error": str(exc), "provider": "unknown", "configured": False})
 
 
+_PROVIDER_PROBE_TIMEOUT_SECONDS = 5
+_PROVIDER_PROBE_MAX_BYTES = 1024 * 1024
+_provider_probe_allow_loopback: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "provider_probe_allow_loopback", default=False
+)
+
+
+def _env_flag_enabled(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _allow_loopback_provider(handler: MomentumHandler) -> bool:
+    """只有显式本地白名单，或当前 HTTP 服务仅绑定回环地址时才放行回环目标。"""
+    if _env_flag_enabled("MOMENTUM_ALLOW_LOCAL_PROVIDER"):
+        return True
+    server = getattr(handler, "server", None)
+    address = getattr(server, "server_address", None)
+    if not isinstance(address, (tuple, list)) or not address:
+        return False
+    host = str(address[0] or "").split("%", 1)[0].strip().lower()
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _parse_provider_probe_base(base_url: str) -> tuple[bool, str, dict[str, object] | None]:
+    candidate = (base_url or "").strip()
+    if not candidate:
+        return False, "模型服务地址为空。", None
+    if any(ord(ch) < 0x20 for ch in candidate):
+        return False, "模型服务地址无效。", None
+    try:
+        parsed = urlsplit(candidate)
+        port = parsed.port
+    except ValueError:
+        return False, "模型服务地址无效。", None
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https"):
+        return False, "模型服务地址仅支持 http 或 https。", None
+    hostname = parsed.hostname
+    if not hostname:
+        return False, "模型服务地址无效。", None
+    if parsed.query or parsed.fragment:
+        return False, "模型服务地址不能包含查询串或片段。", None
+    if port is None:
+        port = 443 if scheme == "https" else 80
+    return True, "", {
+        "scheme": scheme,
+        "hostname": hostname,
+        "port": port,
+        "path": parsed.path or "/",
+    }
+
+
+def _resolve_provider_probe_addresses(
+    hostname: str, port: int, *, allow_loopback: bool
+) -> tuple[bool, str, list[str]]:
+    try:
+        infos = socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
+    except (socket.gaierror, OSError, UnicodeError, ValueError):
+        return False, "无法解析模型服务地址。", []
+    if not infos:
+        return False, "无法解析模型服务地址。", []
+    addresses: list[str] = []
+    for info in infos:
+        try:
+            address = str(info[4][0]).split("%", 1)[0]
+            ip = ipaddress.ip_address(address)
+        except (IndexError, TypeError, ValueError):
+            return False, "模型服务地址无效。", []
+        if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+            ip = ip.ipv4_mapped
+        if ip.is_loopback:
+            if not allow_loopback:
+                return False, "模型服务地址指向本机回环地址，未开启本地白名单时不允许访问。", []
+            addresses.append(str(ip))
+            continue
+        if (
+            not ip.is_global
+            or ip.is_private
+            or ip.is_link_local
+            or ip.is_multicast
+            or ip.is_reserved
+            or ip.is_unspecified
+        ):
+            return False, "模型服务地址指向内网、链路本地、组播或保留地址，已拒绝访问。", []
+        addresses.append(str(ip))
+    deduped = list(dict.fromkeys(addresses))
+    return True, "", deduped
+
+
+def _validate_provider_probe_base(base_url: str, *, allow_loopback: bool) -> tuple[bool, str]:
+    """校验模型探测目标：仅 http/https，默认拒绝内网/回环/链路本地/保留地址。"""
+    valid, reason, parsed = _parse_provider_probe_base(base_url)
+    if not valid or parsed is None:
+        return False, reason
+    valid, reason, _addresses = _resolve_provider_probe_addresses(
+        str(parsed["hostname"]), int(parsed["port"]), allow_loopback=allow_loopback
+    )
+    return valid, reason
+
+
+class _PinnedHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, host: str, port: int, pinned_ip: str, *, timeout: float) -> None:
+        super().__init__(host, port=port, timeout=timeout)
+        self._pinned_ip = pinned_ip
+
+    def connect(self) -> None:
+        self.sock = socket.create_connection(
+            (self._pinned_ip, self.port),
+            self.timeout,
+            self.source_address,
+        )
+
+
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    def __init__(self, host: str, port: int, pinned_ip: str, *, timeout: float) -> None:
+        super().__init__(host, port=port, timeout=timeout, context=ssl.create_default_context())
+        self._pinned_ip = pinned_ip
+
+    def connect(self) -> None:
+        raw_socket = socket.create_connection(
+            (self._pinned_ip, self.port),
+            self.timeout,
+            self.source_address,
+        )
+        try:
+            self.sock = self._context.wrap_socket(raw_socket, server_hostname=self.host)
+        except Exception:
+            raw_socket.close()
+            raise
+
+
+def _fetch_provider_probe_bytes(url: str, timeout: float = _PROVIDER_PROBE_TIMEOUT_SECONDS) -> bytes:
+    """请求模型列表；禁用所有重定向（防止 3xx 跳到内网/元数据地址）与代理绕过。"""
+    valid, reason, parsed = _parse_provider_probe_base(url)
+    if not valid or parsed is None:
+        raise ValueError(reason)
+    valid, reason, addresses = _resolve_provider_probe_addresses(
+        str(parsed["hostname"]),
+        int(parsed["port"]),
+        allow_loopback=_provider_probe_allow_loopback.get(),
+    )
+    if not valid or not addresses:
+        raise ValueError(reason or "模型服务地址无效。")
+
+    hostname = str(parsed["hostname"])
+    port = int(parsed["port"])
+    pinned_ip = addresses[0]
+    scheme = str(parsed["scheme"])
+    path = str(parsed["path"])
+    connection_cls = _PinnedHTTPSConnection if scheme == "https" else _PinnedHTTPConnection
+    connection = connection_cls(hostname, port, pinned_ip, timeout=timeout)
+    try:
+        connection.request(
+            "GET",
+            path,
+            headers={"Accept": "application/json", "Connection": "close"},
+        )
+        response = connection.getresponse()
+        status = int(response.status)
+        if status != 200:
+            raise urllib.error.HTTPError(
+                url, status, "unexpected status", response.headers, None
+            )
+        data = response.read(_PROVIDER_PROBE_MAX_BYTES + 1)
+    finally:
+        connection.close()
+    if len(data) > _PROVIDER_PROBE_MAX_BYTES:
+        raise ValueError("provider model list too large")
+    return data
+
+
 def handle_provider_models(handler: MomentumHandler, user_id: str) -> None:
     """List available models from the configured provider (Ollama only for now)."""
     from ..agent_app import load_provider_config
+    from ..logger import get_logger
+
+    log = get_logger("web")
 
     config = load_provider_config(handler.store.get_all_memory(user_id=user_id))
     if not config.is_ollama:
         handler.send_json({"models": []})
         return
 
-    base_url = (config.base_url or "").removesuffix("/v1")
+    base_url = (config.base_url or "").strip().rstrip("/")
+    if base_url.endswith("/v1"):
+        base_url = base_url[:-3]
+    allow_loopback = _allow_loopback_provider(handler)
+    valid, reason = _validate_provider_probe_base(base_url, allow_loopback=allow_loopback)
+    if not valid:
+        log.warning("provider models probe rejected: %s", reason)
+        handler.send_json({"error": reason, "models": []}, HTTPStatus.BAD_REQUEST)
+        return
+
+    probe_url = f"{base_url}/api/tags"
+    token = _provider_probe_allow_loopback.set(allow_loopback)
     try:
-        import urllib.request
-        import urllib.error
-        req = urllib.request.Request(
-            f"{base_url}/api/tags",
-            headers={"Accept": "application/json"},
-        )
-        with urllib.request.urlopen(req, timeout=5) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-        models = [m.get("name", "") for m in data.get("models", []) if m.get("name")]
-        handler.send_json({"models": models})
+        raw = _fetch_provider_probe_bytes(probe_url)
+        data = json.loads(raw.decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        log.warning("provider models probe failed: HTTP %s", exc.code)
+        if 300 <= int(exc.code) < 400:
+            message = "模型服务返回了不允许的重定向。"
+        else:
+            message = f"无法获取 Ollama 模型列表（上游服务返回 HTTP {exc.code}）。"
+        handler.send_json({"error": message, "models": []}, HTTPStatus.BAD_GATEWAY)
+        return
+    except (TimeoutError, socket.timeout):
+        log.warning("provider models probe timed out")
+        handler.send_json({"error": "获取 Ollama 模型列表超时。", "models": []}, HTTPStatus.GATEWAY_TIMEOUT)
+        return
     except Exception as exc:
-        handler.send_json({"error": f"无法获取 Ollama 模型列表：{exc}", "models": []})
+        log.warning("provider models probe failed: %s", type(exc).__name__)
+        handler.send_json({"error": "无法获取 Ollama 模型列表。", "models": []}, HTTPStatus.BAD_GATEWAY)
+        return
+    finally:
+        _provider_probe_allow_loopback.reset(token)
+
+    if not isinstance(data, dict) or not isinstance(data.get("models", []), list):
+        handler.send_json({"error": "模型服务返回了无法识别的响应。", "models": []}, HTTPStatus.BAD_GATEWAY)
+        return
+    models = [
+        str(item.get("name"))
+        for item in data.get("models", [])
+        if isinstance(item, dict) and item.get("name")
+    ]
+    handler.send_json({"models": models})
 
 
 # ── 导出导入 ──────────────────────────────────────────────────────
@@ -727,8 +1042,8 @@ def handle_get_heartbeat_suggestion(handler: MomentumHandler, user_id: str) -> N
     from ..context import build_user_context, heartbeat_suggestion
     store = handler.store
     tasks = store.list_tasks(status=None, user_id=user_id)
-    ctx = build_user_context(tasks)
-    suggestion = heartbeat_suggestion(tasks, ctx)
+    ctx = build_user_context(tasks, store=store, user_id=user_id)
+    suggestion = heartbeat_suggestion(tasks, ctx, store=store, user_id=user_id)
     should_trigger = store.should_trigger_heartbeat(user_id=user_id)
     if should_trigger:
         # 只有真正投递出建议才推进计时器。前端每 60 秒就会问一次，

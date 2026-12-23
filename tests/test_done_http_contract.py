@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import threading
 import uuid
 import urllib.error
@@ -520,7 +521,12 @@ def test_done_http_replays_persistent_idempotency_after_server_restart(tmp_path,
                     "SELECT token FROM sessions WHERE user_id = ?", (user_id,)
                 ).fetchall()
             }
-        assert user_session_tokens == {first_token, second_token}
+        expected_session_hashes = {
+            hashlib.sha256(first_token.encode("utf-8")).hexdigest(),
+            hashlib.sha256(second_token.encode("utf-8")).hexdigest(),
+        }
+        assert user_session_tokens == expected_session_hashes
+        assert first_token not in user_session_tokens and second_token not in user_session_tokens
 
         before_replay_counts, before_replay_snapshot = _database_table_snapshot(second_store)
         replay_status, replay_body = _post_done(

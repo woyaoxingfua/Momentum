@@ -246,7 +246,8 @@ async function init() {
     loadInsights();
   } catch (e) {
     console.error(e);
-    document.getElementById("insightsList").innerHTML = `<p class="muted">加载失败：${e.message}</p>`;
+    const list = document.getElementById("insightsList");
+    if (list) renderInsightsFailure(list, e);
   }
 }
 
@@ -384,23 +385,62 @@ function renderCharts(data) {
   });
 }
 
+function appendMutedMessage(container, text) {
+  container.replaceChildren();
+  const paragraph = document.createElement("p");
+  paragraph.className = "muted";
+  paragraph.textContent = String(text);
+  container.append(paragraph);
+}
+
+export function renderInsightsFailure(list, error, prefix = "加载失败") {
+  const message = error && error.message !== undefined ? String(error.message) : "请求失败";
+  appendMutedMessage(list, `${prefix}：${message}`);
+}
+
+export function renderInsightsPayload(list, res) {
+  const insights = Array.isArray(res?.insights) ? res.insights : [];
+  const visible = insights
+    .filter((item) => item && typeof item === "object")
+    .filter((item) => item.category !== "achievement" || Number(item.priority) >= 2)
+    .slice(0, 6);
+  if (visible.length > 0) {
+    const items = visible.map((insight) => {
+      const item = document.createElement("div");
+      item.className = "insight-item";
+      const icon = document.createElement("span");
+      icon.className = "insight-icon";
+      icon.textContent = String(insight.icon ?? "");
+      const title = document.createElement("strong");
+      title.className = "insight-title";
+      title.textContent = String(insight.title ?? "");
+      const detail = document.createElement("span");
+      detail.className = "insight-detail";
+      detail.textContent = `：${String(insight.detail ?? "")}`;
+      item.append(icon, title, detail);
+      return item;
+    });
+    list.replaceChildren(...items);
+    return;
+  }
+  if (res?.summary) {
+    const item = document.createElement("div");
+    item.className = "insight-item";
+    item.textContent = String(res.summary);
+    list.replaceChildren(item);
+    return;
+  }
+  appendMutedMessage(list, "暂无足够数据生成洞察。继续使用 Momentum，我会逐渐了解你的工作模式。");
+}
+
 async function loadInsights() {
+  const list = document.getElementById("insightsList");
+  if (!list) return;
   try {
     const res = await requestJson("/api/advice");
-    const list = document.getElementById("insightsList");
-    if (res.insights && res.insights.length > 0) {
-      list.innerHTML = res.insights
-        .filter((i) => i.category !== "achievement" || i.priority >= 2)
-        .slice(0, 6)
-        .map((i) => `<div class="insight-item">${i.icon} <strong>${i.title}</strong>：${i.detail}</div>`)
-        .join("");
-    } else if (res.summary) {
-      list.innerHTML = `<div class="insight-item">${res.summary}</div>`;
-    } else {
-      list.innerHTML = `<p class="muted">暂无足够数据生成洞察。继续使用 Momentum，我会逐渐了解你的工作模式。</p>`;
-    }
+    renderInsightsPayload(list, res);
   } catch {
-    document.getElementById("insightsList").innerHTML = `<p class="muted">洞察加载失败</p>`;
+    appendMutedMessage(list, "洞察加载失败");
   }
 }
 

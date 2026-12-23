@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import json
+import re
+import threading
 import time
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -9,15 +11,17 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 from ..logger import get_logger, init_from_env, request_context, log_api_request
+from .utils import header_value, parse_bearer_token
 
 log = get_logger("web")
 
 # 按 database_url 缓存 store 实例，避免每次请求都新建数据库连接
 _store_cache: dict[str, object] = {}
+_store_cache_lock = threading.Lock()
 
 
 def _get_user_id(handler: MomentumHandler) -> str | None:
-    token = handler.headers.get("Authorization", "").replace("Bearer ", "")
+    token = parse_bearer_token(header_value(getattr(handler, "headers", None), "Authorization"))
     if not token:
         return None
     return handler.store.validate_session(token)
@@ -43,17 +47,26 @@ class _RequestBodyTooLarge(Exception):
         self.max_bytes = max_bytes
 
 
+class _InvalidRequestBody(ValueError):
+    """Raised when Content-Length or JSON body is malformed."""
+
+
 class MomentumHandler(BaseHTTPRequestHandler):
     database_url: str
     _last_status: int = 200
     protocol_version = "HTTP/1.1"  # SSE 流式输出需要 HTTP/1.1
+    BODY_DRAIN_TIMEOUT = 1.0
+    MAX_BODY_DRAIN_BYTES = 32 * 1024 * 1024
 
     @property
     def store(self):
-        if self.database_url not in _store_cache:
-            from ..storage import create_task_store
-            _store_cache[self.database_url] = create_task_store(self.database_url)
-        return _store_cache[self.database_url]
+        with _store_cache_lock:
+            store = _store_cache.get(self.database_url)
+            if store is None:
+                from ..storage import create_task_store
+                store = create_task_store(self.database_url)
+                _store_cache[self.database_url] = store
+            return store
 
     def send_json(self, payload: dict[str, object], status: HTTPStatus = HTTPStatus.OK) -> None:
         self._last_status = status.value
@@ -65,22 +78,97 @@ class MomentumHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    SECURITY_HEADERS = (
+        ("X-Content-Type-Options", "nosniff"),
+        ("X-Frame-Options", "DENY"),
+        ("Referrer-Policy", "no-referrer"),
+        ("Permissions-Policy", "camera=(), microphone=(), geolocation=()"),
+    )
+
+    def end_headers(self) -> None:
+        for name, value in self.SECURITY_HEADERS:
+            self.send_header(name, value)
+        super().end_headers()
+
     def send_error(self, status: HTTPStatus) -> None:
         self._last_status = status.value
         super().send_error(status)
 
+    def do_OPTIONS(self) -> None:
+        self._last_status = int(HTTPStatus.NO_CONTENT)
+        self.send_response(HTTPStatus.NO_CONTENT)
+        self.send_header("Allow", "GET, POST, PUT, OPTIONS")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
     def read_json(self, *, max_body_size: int = MAX_REQUEST_BODY) -> dict[str, object]:
-        length = int(self.headers.get("Content-Length", "0"))
+        length_values = self.headers.get_all("Content-Length")
+        if not length_values:
+            length = 0
+        else:
+            if len(length_values) != 1:
+                raise _InvalidRequestBody("Content-Length 无效。")
+            raw_length = str(length_values[0]).strip()
+            if not re.fullmatch(r"[0-9]+", raw_length, flags=re.ASCII):
+                raise _InvalidRequestBody("Content-Length 无效。")
+            try:
+                length = int(raw_length)
+            except (TypeError, ValueError):
+                raise _InvalidRequestBody("Content-Length 无效。") from None
         if length == 0:
             return {}
         if length > max_body_size:
             raise _RequestBodyTooLarge(max_body_size)
-        raw = self.rfile.read(length).decode("utf-8")
+        raw_bytes = self.rfile.read(length)
+        if len(raw_bytes) != length:
+            raise _InvalidRequestBody("请求体不是合法的 JSON。")
+        try:
+            raw = raw_bytes.decode("utf-8")
+        except UnicodeDecodeError:
+            raise _InvalidRequestBody("请求体不是合法的 UTF-8 JSON。") from None
         try:
             value = json.loads(raw)
-        except json.JSONDecodeError:
-            return {}
-        return value if isinstance(value, dict) else {}
+        except (json.JSONDecodeError, ValueError):
+            raise _InvalidRequestBody("请求体不是合法的 JSON。") from None
+        if not isinstance(value, dict):
+            raise _InvalidRequestBody("请求体必须是 JSON 对象。")
+        return value
+
+    def _drain_unread_body(self) -> None:
+        """在返回 413 后尽量读完未消费的请求体，避免 Windows 关闭带未读数据
+        的套接字时触发 RST，导致客户端还没读到 413 响应就收到连接中止。"""
+        length_values = (
+            self.headers.get_all("Content-Length")
+            if hasattr(self.headers, "get_all")
+            else None
+        )
+        if not length_values:
+            return
+        if len(length_values) != 1:
+            return
+        raw_length = str(length_values[0]).strip()
+        if not re.fullmatch(r"[0-9]+", raw_length, flags=re.ASCII):
+            return
+        try:
+            remaining = int(raw_length)
+        except (TypeError, ValueError):
+            return
+        remaining = min(remaining, self.MAX_BODY_DRAIN_BYTES)
+        if remaining <= 0:
+            return
+        deadline = time.monotonic() + self.BODY_DRAIN_TIMEOUT
+        try:
+            while remaining > 0:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    break
+                self.connection.settimeout(max(0.01, min(left, self.BODY_DRAIN_TIMEOUT)))
+                chunk = self.rfile.read(min(65536, remaining))
+                if not chunk:
+                    break
+                remaining -= len(chunk)
+        except OSError:
+            pass
 
     def log_message(self, format: str, *args: object) -> None:
         log.debug("http: " + format % args)
@@ -187,6 +275,18 @@ class MomentumHandler(BaseHTTPRequestHandler):
         "relations": _handlers.handle_add_task_relation,
     }
 
+    @staticmethod
+    def _task_id_path(path: str) -> bool:
+        parts = path.split("/")
+        return len(parts) == 4 and parts[0] == "" and parts[1] == "api" and parts[2] == "tasks" and bool(parts[3])
+
+    @staticmethod
+    def _task_action_route(path: str):
+        parts = path.split("/")
+        if len(parts) == 5 and parts[0] == "" and parts[1] == "api" and parts[2] == "tasks" and parts[3] and parts[4]:
+            return parts[4]
+        return None
+
     def do_GET(self):
         t0 = time.time()
         parsed = urlparse(self.path)
@@ -226,20 +326,25 @@ class MomentumHandler(BaseHTTPRequestHandler):
                     self.send_json({"user_id": user_id})
                 elif path == "/api/provider":
                     self._handlers.handle_provider(self, user_id)
+                elif path == "/api/tasks/frequent":
+                    self._handlers.handle_frequent_tasks(self, path, user_id)
                 elif path in self.GET_EXACT_ROUTES:
                     self.GET_EXACT_ROUTES[path](self, user_id)
-                elif path.startswith("/api/tasks/"):
-                    suffix = path.rsplit("/", 1)[-1]
-                    if suffix in self.GET_PREFIX_ROUTES:
-                        self.GET_PREFIX_ROUTES[suffix](self, path, user_id)
+                else:
+                    action = self._task_action_route(path)
+                    if action is not None and action in self.GET_PREFIX_ROUTES and action != "frequent":
+                        self.GET_PREFIX_ROUTES[action](self, path, user_id)
                     else:
                         self.send_error(HTTPStatus.NOT_FOUND)
-                else:
-                    self.send_error(HTTPStatus.NOT_FOUND)
-            except Exception as exc:
+            except _InvalidRequestBody as exc:
+                try:
+                    self.send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+                except Exception:
+                    pass
+            except Exception:
                 log.exception("GET %s failed", parsed.path)
                 try:
-                    self.send_json({"error": f"服务器错误：{exc}"}, HTTPStatus.INTERNAL_SERVER_ERROR)
+                    self.send_json({"error": "服务器错误：请稍后重试。"}, HTTPStatus.INTERNAL_SERVER_ERROR)
                 except Exception:
                     pass
             finally:
@@ -266,24 +371,30 @@ class MomentumHandler(BaseHTTPRequestHandler):
 
                 if path in self.POST_EXACT_ROUTES:
                     self.POST_EXACT_ROUTES[path](self, user_id)
-                elif path.startswith("/api/tasks/"):
-                    suffix = path.rsplit("/", 1)[-1]
-                    if suffix in self.POST_PREFIX_ROUTES:
-                        self.POST_PREFIX_ROUTES[suffix](self, path, user_id)
+                else:
+                    action = self._task_action_route(path)
+                    if action is not None and action in self.POST_PREFIX_ROUTES:
+                        self.POST_PREFIX_ROUTES[action](self, path, user_id)
                     else:
                         self.send_error(HTTPStatus.NOT_FOUND)
-                else:
-                    self.send_error(HTTPStatus.NOT_FOUND)
             except _RequestBodyTooLarge as exc:
                 self.close_connection = True
-                self.send_json(
-                    {"error": f"请求体过大，最大 {exc.max_bytes // 1024 // 1024} MiB ({exc.max_bytes:,} bytes)"},
-                    HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
-                )
-            except Exception as exc:
+                try:
+                    self.send_json(
+                        {"error": f"请求体过大，最大 {exc.max_bytes // 1024 // 1024} MiB ({exc.max_bytes:,} bytes)"},
+                        HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+                    )
+                finally:
+                    self._drain_unread_body()
+            except _InvalidRequestBody as exc:
+                try:
+                    self.send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+                except Exception:
+                    pass
+            except Exception:
                 log.exception("POST %s failed", parsed.path)
                 try:
-                    self.send_json({"error": f"服务器错误：{exc}"}, HTTPStatus.INTERNAL_SERVER_ERROR)
+                    self.send_json({"error": "服务器错误：请稍后重试。"}, HTTPStatus.INTERNAL_SERVER_ERROR)
                 except Exception:
                     pass
             finally:
@@ -295,30 +406,35 @@ class MomentumHandler(BaseHTTPRequestHandler):
         from . import handlers
         t0 = time.time()
         parsed = urlparse(self.path)
-        user_id = _require_auth(self)
-        if user_id is None:
-            return
         with request_context():
             try:
+                user_id = _require_auth(self)
+                if user_id is None:
+                    return
                 path = parsed.path
                 # PUT /api/tasks/<id> 编辑任务；需排除 POST 专用的 action 后缀
-                if (
-                    path.startswith("/api/tasks/")
-                    and path.rsplit("/", 1)[-1] not in set(self.POST_PREFIX_ROUTES.keys())
-                ):
+                if self._task_id_path(path) and path.split("/")[3] not in self.POST_PREFIX_ROUTES:
                     handlers.handle_edit_task(self, path, user_id)
                 else:
                     self.send_error(HTTPStatus.NOT_FOUND)
             except _RequestBodyTooLarge as exc:
                 self.close_connection = True
-                self.send_json(
-                    {"error": f"请求体过大，最大 {exc.max_bytes // 1024 // 1024} MiB ({exc.max_bytes:,} bytes)"},
-                    HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
-                )
-            except Exception as exc:
+                try:
+                    self.send_json(
+                        {"error": f"请求体过大，最大 {exc.max_bytes // 1024 // 1024} MiB ({exc.max_bytes:,} bytes)"},
+                        HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+                    )
+                finally:
+                    self._drain_unread_body()
+            except _InvalidRequestBody as exc:
+                try:
+                    self.send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+                except Exception:
+                    pass
+            except Exception:
                 log.exception("PUT %s failed", parsed.path)
                 try:
-                    self.send_json({"error": f"服务器错误：{exc}"}, HTTPStatus.INTERNAL_SERVER_ERROR)
+                    self.send_json({"error": "服务器错误：请稍后重试。"}, HTTPStatus.INTERNAL_SERVER_ERROR)
                 except Exception:
                     pass
             finally:
