@@ -424,62 +424,9 @@ function initMobileNav() {
       const msg = mobileChatInput.value.trim();
       if (!msg) return;
       mobileChatInput.value = "";
-
-      // Append user message to both logs
-      const desktopMsg = document.createElement("div");
-      desktopMsg.className = "message user";
-      desktopMsg.textContent = msg;
-      els.chatLog.appendChild(desktopMsg);
-      els.chatLog.scrollTop = els.chatLog.scrollHeight;
+      els.chatInput.value = msg;
+      await sendChat({ preventDefault() {} });
       syncMobileChat();
-
-      // Agent response placeholder
-      const agentMsg = document.createElement("div");
-      agentMsg.className = "message agent";
-      agentMsg.textContent = "…";
-      els.chatLog.appendChild(agentMsg);
-      els.chatLog.scrollTop = els.chatLog.scrollHeight;
-      syncMobileChat();
-
-      try {
-        const token = localStorage.getItem("momentum_token");
-        const resp = await fetch("/api/chat/stream", {
-          method: "POST",
-          headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
-          body: JSON.stringify({ message: msg }),
-        });
-        if (resp.status === 401) {
-          localStorage.removeItem("momentum_token");
-          window.location.href = "/login.html";
-          return;
-        }
-        if (!resp.ok || !resp.body) throw new Error("请求失败");
-        const reader = resp.body.getReader();
-        const dec = new TextDecoder();
-        let buf = "", full = "";
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          buf += dec.decode(value, { stream: true });
-          const lines = buf.split("\n");
-          buf = lines.pop() || "";
-          for (const line of lines) {
-            if (line.startsWith("data: ")) {
-              try {
-                const p = JSON.parse(line.slice(6));
-                if (p.type === "chunk" && typeof p.text === "string") full += p.text;
-                else if (p.type === "error") full = p.message || "请求失败";
-              } catch {}
-            }
-          }
-          agentMsg.textContent = full || "…";
-          els.chatLog.scrollTop = els.chatLog.scrollHeight;
-          syncMobileChat();
-        }
-      } catch (err) {
-        agentMsg.textContent = `连接失败：${err.message}`;
-      }
-      if (onAfterChat) await onAfterChat();
     });
   }
 

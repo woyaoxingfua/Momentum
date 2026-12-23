@@ -4,6 +4,8 @@ import asyncio
 import base64
 import hashlib
 import threading
+import time
+import uuid
 from collections import OrderedDict
 from collections.abc import AsyncIterator
 from datetime import datetime
@@ -32,11 +34,19 @@ _conversation_history_lock = threading.RLock()
 MAX_CACHE_ITEMS = 64
 MAX_INPUT_CHARS = 10000
 MAX_OUTPUT_CHARS = 50000
+CHAT_RESUME_DRAIN_TIMEOUT = 30.0
 _agent_cache: OrderedDict[tuple, object] = OrderedDict()
 _agent_cache_lock = threading.Lock()
 
 
 CHAT_HISTORY_MEMORY_KEY = "chat_history"
+
+
+class ChatRunControl:
+    """请求线程与流式生成器之间的断线信号。"""
+
+    def __init__(self) -> None:
+        self.disconnected = False
 
 
 def _now_time_string() -> str:
@@ -462,6 +472,8 @@ __all__ = [
     "set_user_config_cmd",
     "run_agent_message",
     "run_agent_message_stream",
+    "run_agent_message_stream_resume",
+    "ChatRunControl",
     "provider_status",
     "clear_conversation_history",
     "plain_chat_history",
@@ -1186,14 +1198,426 @@ def _describe_stream_failure(exc: Exception, *, has_image: bool, provider=None) 
         return "当前模型似乎不接受图片输入。请换用具备视觉能力的模型，或先用文字描述任务。"
     return "流式请求中断，系统没有自动重跑，以避免重复执行工具。请先检查任务状态，再决定是否重新发送。"
 
-async def run_agent_message_stream(
-    database_url: str, message: str, *, image_base64: str | None = None, user_id: str = DEFAULT_USER_ID
+
+def _supports_chat_runs(store) -> bool:
+    return all(
+        callable(getattr(store, name, None))
+        for name in (
+            "create_chat_run",
+            "get_chat_run",
+            "checkpoint_chat_run",
+            "finish_chat_run",
+            "claim_chat_run_for_resume",
+        )
+    )
+
+
+def _serialize_chat_run_state(result) -> str | None:
+    to_state = getattr(result, "to_state", None)
+    if not callable(to_state):
+        return None
+    try:
+        state = to_state()
+        to_string = getattr(state, "to_string", None)
+        if not callable(to_string):
+            return None
+        return to_string()
+    except Exception as exc:
+        log.warning("序列化对话运行状态失败：%s", exc)
+        return None
+
+
+def _decode_tool_events(raw: str | None) -> list[dict]:
+    if not raw:
+        return []
+    try:
+        items = json.loads(raw)
+    except (TypeError, ValueError):
+        return []
+    if not isinstance(items, list):
+        return []
+    return [dict(item) for item in items if isinstance(item, dict)]
+
+
+async def _checkpoint_chat_run(
+    store,
+    run_id: str,
+    user_id: str,
+    *,
+    state_json: str | None,
+    partial_output: str,
+    tool_events: list[dict],
+) -> None:
+    try:
+        await asyncio.to_thread(
+            store.checkpoint_chat_run,
+            run_id,
+            user_id,
+            state_json=state_json,
+            partial_output=partial_output,
+            tool_events_json=json.dumps(tool_events, ensure_ascii=False, default=str),
+        )
+    except Exception as exc:
+        log.warning("保存对话运行检查点失败：%s", exc)
+
+
+async def _finish_chat_run(
+    store,
+    run_id: str,
+    user_id: str,
+    *,
+    status: str,
+    partial_output: str,
+    state_json: str | None = None,
+    tool_events: list[dict] | None = None,
+    error: str | None = None,
+    clear_state: bool = False,
+) -> None:
+    try:
+        await asyncio.to_thread(
+            store.finish_chat_run,
+            run_id,
+            user_id,
+            status=status,
+            partial_output=partial_output,
+            state_json=state_json,
+            tool_events_json=(
+                json.dumps(tool_events, ensure_ascii=False, default=str)
+                if tool_events is not None
+                else None
+            ),
+            error=error,
+            clear_state=clear_state,
+        )
+    except Exception as exc:
+        log.warning("更新对话运行状态失败：%s", exc)
+
+
+def _extract_tool_name(item) -> str:
+    name = getattr(item, "tool_name", None)
+    if not name:
+        raw = getattr(item, "raw_item", None)
+        if isinstance(raw, dict):
+            name = raw.get("name")
+            if not name and isinstance(raw.get("function"), dict):
+                name = raw["function"].get("name")
+        else:
+            name = getattr(raw, "name", None)
+    return str(name or "tool")
+
+
+def _extract_tool_call_id(item) -> str | None:
+    raw = getattr(item, "raw_item", None)
+    if isinstance(raw, dict):
+        value = raw.get("call_id") or raw.get("id")
+    else:
+        value = getattr(raw, "call_id", None) or getattr(raw, "id", None)
+    if value is None:
+        value = getattr(item, "call_id", None) or getattr(item, "id", None)
+    return str(value) if value else None
+
+
+def _record_tool_event(tool_events: list[dict], name: str, status: str) -> None:
+    now = datetime.now().astimezone().isoformat(timespec="seconds")
+    if status == "running":
+        tool_events.append({"name": name, "status": "running", "started_at": now})
+        return
+    for event in reversed(tool_events):
+        if event.get("name") == name and event.get("status") == "running":
+            event["status"] = "done"
+            event["finished_at"] = now
+            return
+    tool_events.append(
+        {"name": name, "status": "done", "started_at": now, "finished_at": now}
+    )
+
+
+def _with_final_assistant_text(items: list, final_text: str) -> list:
+    result = list(items) if isinstance(items, list) else []
+    for index in range(len(result) - 1, -1, -1):
+        item = result[index]
+        if isinstance(item, dict) and item.get("role") == "assistant":
+            updated = dict(item)
+            updated["content"] = final_text
+            result[index] = updated
+            return result
+    result.append({"role": "assistant", "content": final_text})
+    return result
+
+
+async def _stream_configured_result(
+    *,
+    result,
+    store,
+    user_id: str,
+    run_id: str | None,
+    base_history: list,
+    prefix_text: str = "",
+    initial_state_json: str | None = None,
+    existing_tool_events: list[dict] | None = None,
+    control: ChatRunControl | None = None,
+    has_image: bool = False,
+    provider=None,
 ) -> AsyncIterator[dict]:
-    """Stream an agent run and fail closed rather than rerunning it.
+    from agents.stream_events import RawResponsesStreamEvent, RunItemStreamEvent
+
+    iterator = result.stream_events().__aiter__()
+    chunks_text = ""
+    tool_events = list(existing_tool_events or [])
+    tool_in_flight = 0
+    last_safe_state_json = initial_state_json
+    last_checkpoint_at = 0.0
+    terminal_status_saved = False
+    tool_names_by_call_id: dict[str, str] = {}
+
+    async def _persist_checkpoint(*, force: bool = False) -> None:
+        nonlocal last_checkpoint_at
+        if not run_id:
+            return
+        now = time.monotonic()
+        if not force and now - last_checkpoint_at < 0.25:
+            return
+        last_checkpoint_at = now
+        await _checkpoint_chat_run(
+            store,
+            run_id,
+            user_id,
+            state_json=last_safe_state_json,
+            partial_output=prefix_text + chunks_text,
+            tool_events=tool_events,
+        )
+
+    async def _process_sdk_event(event) -> list[dict]:
+        nonlocal chunks_text, tool_in_flight, last_safe_state_json
+        outgoing: list[dict] = []
+        if isinstance(event, RunItemStreamEvent):
+            if event.name == "tool_called":
+                name = _extract_tool_name(event.item)
+                call_id = _extract_tool_call_id(event.item)
+                if call_id:
+                    tool_names_by_call_id[call_id] = name
+                tool_in_flight += 1
+                _record_tool_event(tool_events, name, "running")
+                outgoing.append({"type": "tool_start", "name": name})
+            elif event.name == "tool_output":
+                call_id = _extract_tool_call_id(event.item)
+                name = (
+                    tool_names_by_call_id.pop(call_id, None)
+                    if call_id
+                    else None
+                ) or _extract_tool_name(event.item)
+                tool_in_flight = max(0, tool_in_flight - 1)
+                _record_tool_event(tool_events, name, "done")
+                state = _serialize_chat_run_state(result)
+                if state is not None:
+                    last_safe_state_json = state
+                await _persist_checkpoint(force=True)
+                outgoing.append({"type": "tool_end", "name": name})
+        elif isinstance(event, RawResponsesStreamEvent):
+            data = event.data
+            dtype = type(data).__name__
+            delta = getattr(data, "delta", None)
+            if delta and "TextDelta" in dtype and "Reasoning" not in dtype:
+                text = str(delta)
+                chunks_text += text
+                await _persist_checkpoint()
+                outgoing.append({"type": "chunk", "text": text})
+        return outgoing
+
+    async def _cancel_after_disconnect() -> None:
+        nonlocal last_safe_state_json, terminal_status_saved
+        mode = "after_turn" if tool_in_flight > 0 else "immediate"
+        if mode == "immediate":
+            pre_cancel_state = _serialize_chat_run_state(result)
+            if pre_cancel_state is not None:
+                last_safe_state_json = pre_cancel_state
+        try:
+            result.cancel(mode)
+        except Exception as exc:
+            log.warning("取消对话运行失败：%s", exc)
+        if mode == "after_turn":
+            deadline = time.monotonic() + CHAT_RESUME_DRAIN_TIMEOUT
+            drain_timed_out = False
+            while True:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    drain_timed_out = True
+                    break
+                try:
+                    sdk_event = await asyncio.wait_for(iterator.__anext__(), timeout=left)
+                except StopAsyncIteration:
+                    break
+                except asyncio.TimeoutError:
+                    drain_timed_out = True
+                    break
+                except (asyncio.CancelledError, Exception) as exc:
+                    log.debug("停止后继续消费流时结束：%s", type(exc).__name__)
+                    break
+                try:
+                    await _process_sdk_event(sdk_event)
+                except Exception as exc:
+                    log.debug("停止后处理事件失败：%s", exc)
+            if drain_timed_out:
+                try:
+                    result.cancel("immediate")
+                except Exception:
+                    pass
+                if run_id:
+                    await _finish_chat_run(
+                        store,
+                        run_id,
+                        user_id,
+                        status="failed",
+                        partial_output=prefix_text + chunks_text,
+                        tool_events=tool_events,
+                        error="工具执行超时，结果不确定，已禁用自动续跑。",
+                        clear_state=True,
+                    )
+                    terminal_status_saved = True
+                return
+            drained_state = _serialize_chat_run_state(result)
+            if drained_state is not None:
+                last_safe_state_json = drained_state
+        else:
+            run_loop_task = getattr(result, "run_loop_task", None)
+            if run_loop_task is not None:
+                try:
+                    await asyncio.wait_for(asyncio.shield(run_loop_task), timeout=1.0)
+                except BaseException:
+                    pass
+        if run_id:
+            await _finish_chat_run(
+                store,
+                run_id,
+                user_id,
+                status="interrupted",
+                partial_output=prefix_text + chunks_text,
+                state_json=last_safe_state_json,
+                tool_events=tool_events,
+                error="已停止生成，可继续。",
+            )
+            terminal_status_saved = True
+
+    try:
+        while True:
+            if control is not None and control.disconnected:
+                await _cancel_after_disconnect()
+                return
+            try:
+                sdk_event = await iterator.__anext__()
+            except StopAsyncIteration:
+                break
+            outgoing = await _process_sdk_event(sdk_event)
+            if control is not None and control.disconnected:
+                await _cancel_after_disconnect()
+                return
+            for event in outgoing:
+                yield event
+                if control is not None and control.disconnected:
+                    await _cancel_after_disconnect()
+                    return
+
+        run_loop_exception = getattr(result, "run_loop_exception", None)
+        if run_loop_exception:
+            raise run_loop_exception
+        if not getattr(result, "is_complete", False):
+            raise RuntimeError("Agent stream ended before the run completed")
+
+        final_output = getattr(result, "final_output", None)
+        if isinstance(final_output, str) and final_output:
+            new_text = final_output
+        elif final_output is not None:
+            new_text = str(final_output)
+        else:
+            new_text = chunks_text
+        full_text = prefix_text + new_text
+        try:
+            final_items = result.to_input_list()
+        except Exception:
+            final_items = list(base_history) + [{"role": "assistant", "content": full_text}]
+        _commit_history_after_run(
+            user_id,
+            base_history,
+            _with_final_assistant_text(final_items, full_text),
+            store,
+        )
+        if run_id:
+            await _finish_chat_run(
+                store,
+                run_id,
+                user_id,
+                status="completed",
+                partial_output=full_text,
+                tool_events=tool_events,
+                clear_state=True,
+            )
+            terminal_status_saved = True
+        yield {"type": "done"}
+    except Exception as exc:
+        log.warning("Streaming failed; automatic rerun disabled to avoid repeating tools: %s", exc)
+        message = _describe_stream_failure(exc, has_image=has_image, provider=provider)
+        if run_id:
+            if tool_in_flight > 0:
+                message = "工具执行中断，结果不确定；已禁用自动续跑，请先检查任务状态再重新发送。"
+                state = None
+                clear_state = True
+            else:
+                state = last_safe_state_json or _serialize_chat_run_state(result)
+                clear_state = False
+            await _finish_chat_run(
+                store,
+                run_id,
+                user_id,
+                status="failed",
+                partial_output=prefix_text + chunks_text,
+                state_json=state,
+                tool_events=tool_events,
+                error=message,
+                clear_state=clear_state,
+            )
+            terminal_status_saved = True
+        yield {"type": "error", "message": message}
+        yield {"type": "done"}
+    finally:
+        if run_id and not terminal_status_saved:
+            try:
+                try:
+                    result.cancel("immediate")
+                except Exception:
+                    pass
+                interrupted_with_uncertain_tool = tool_in_flight > 0
+                store.finish_chat_run(
+                    run_id,
+                    user_id,
+                    status="failed" if interrupted_with_uncertain_tool else "interrupted",
+                    partial_output=prefix_text + chunks_text,
+                    state_json=None if interrupted_with_uncertain_tool else last_safe_state_json,
+                    tool_events_json=json.dumps(tool_events, ensure_ascii=False, default=str),
+                    error=(
+                        "工具执行中断，结果不确定，已禁用自动续跑。"
+                        if interrupted_with_uncertain_tool
+                        else "已停止生成，可继续。"
+                    ),
+                    clear_state=interrupted_with_uncertain_tool,
+                )
+            except Exception:
+                pass
+
+
+async def run_agent_message_stream(
+    database_url: str,
+    message: str,
+    *,
+    image_base64: str | None = None,
+    user_id: str = DEFAULT_USER_ID,
+    control: ChatRunControl | None = None,
+) -> AsyncIterator[dict]:
+    """Stream an agent run, checkpointing durable RunState on interruptions.
 
     Yields dict events:
+    - {"type": "run", "run_id": "..."}
     - {"type": "tool_start", "name": "search_tasks"}
-    - {"type": "tool_end", "name": "search_tasks", "result": "..."}
+    - {"type": "tool_end", "name": "search_tasks"}
     - {"type": "chunk", "text": "你好"}
     - {"type": "done"}
     - {"type": "error", "message": "..."}
@@ -1255,31 +1679,9 @@ async def run_agent_message_stream(
             workflow_name="momentum-chat-stream",
         )
 
-    # ── 尝试真流式 ──
+    tracked = _supports_chat_runs(store)
     try:
-        from agents.stream_events import RunItemStreamEvent, RawResponsesStreamEvent
         result = Runner.run_streamed(agent, agent_input, max_turns=30, hooks=_make_hooks(), run_config=run_config)
-        async for event in result.stream_events():
-            if isinstance(event, RunItemStreamEvent):
-                if event.name == "tool_called":
-                    tool_name = getattr(event.item, "tool_name", None) or getattr(event.item, "raw_item", {}).get("name", "tool")
-                    yield {"type": "tool_start", "name": str(tool_name)}
-                elif event.name == "tool_output":
-                    tool_name = getattr(event.item, "tool_name", None) or "tool"
-                    yield {"type": "tool_end", "name": str(tool_name)}
-            elif isinstance(event, RawResponsesStreamEvent):
-                data = event.data
-                dtype = type(data).__name__
-                # 只推送文本增量（跳过推理增量）
-                if hasattr(data, "delta") and data.delta and "TextDelta" in dtype and "Reasoning" not in dtype:
-                    yield {"type": "chunk", "text": data.delta}
-
-        if result.is_complete:
-            _commit_history_after_run(user_id, history, result.to_input_list(), store)
-            yield {"type": "done"}
-            log.info("agent stream done (real streaming): user=%r", user_id)
-            return
-        raise RuntimeError("Agent stream ended before the run completed")
     except Exception as exc:
         log.warning("Streaming failed; automatic rerun disabled to avoid repeating tools: %s", exc)
         yield {
@@ -1288,6 +1690,173 @@ async def run_agent_message_stream(
         }
         yield {"type": "done"}
         return
+
+    run_id = None
+    initial_state_json = None
+    if tracked:
+        run_id = uuid.uuid4().hex
+        initial_state_json = _serialize_chat_run_state(result)
+        try:
+            store.create_chat_run(
+                run_id,
+                user_id,
+                message,
+                history,
+                state_json=initial_state_json,
+            )
+        except Exception as exc:
+            log.warning("创建对话运行记录失败：%s", exc)
+            run_id = None
+        if run_id:
+            supersede = getattr(store, "supersede_chat_runs", None)
+            if callable(supersede):
+                try:
+                    await asyncio.to_thread(supersede, user_id, run_id)
+                except Exception as exc:
+                    log.warning("清理旧的可恢复对话运行失败：%s", exc)
+            yield {"type": "run", "run_id": run_id, "status": "running"}
+
+    async for event in _stream_configured_result(
+        result=result,
+        store=store,
+        user_id=user_id,
+        run_id=run_id,
+        base_history=history,
+        initial_state_json=initial_state_json,
+        control=control,
+        has_image=bool(image_base64),
+        provider=provider,
+    ):
+        yield event
+
+
+async def run_agent_message_stream_resume(
+    database_url: str,
+    run_id: str,
+    *,
+    user_id: str = DEFAULT_USER_ID,
+    control: ChatRunControl | None = None,
+    already_claimed: bool = False,
+) -> AsyncIterator[dict]:
+    """Resume a previously interrupted/failed chat run from its persisted RunState."""
+    log.info("agent_stream_resume user=%r run=%r", user_id, run_id)
+    store = create_task_store(database_url)
+    if not _supports_chat_runs(store):
+        yield {"type": "error", "message": "当前存储不支持恢复对话运行。"}
+        yield {"type": "done"}
+        return
+
+    run = store.get_chat_run(run_id, user_id=user_id)
+    if run is None:
+        yield {"type": "error", "message": "没有找到可恢复的对话运行。"}
+        yield {"type": "done"}
+        return
+    if already_claimed:
+        if run.get("status") != "resuming":
+            yield {"type": "error", "message": "该对话没有有效的恢复占用，请刷新后重试。"}
+            yield {"type": "done"}
+            return
+    elif run.get("status") in ("interrupted", "failed"):
+        claimed = store.claim_chat_run_for_resume(run_id, user_id=user_id)
+        if claimed is None:
+            yield {"type": "error", "message": "该对话正在恢复或已不可恢复，请稍后刷新。"}
+            yield {"type": "done"}
+            return
+        run = claimed
+    else:
+        yield {"type": "error", "message": "该对话运行当前不可恢复。"}
+        yield {"type": "done"}
+        return
+
+    state_json = run.get("state_json")
+    prefix_text = str(run.get("partial_output") or "")
+    tool_events = _decode_tool_events(run.get("tool_events_json"))
+    try:
+        base_history = json.loads(run.get("base_history_json") or "[]")
+    except (TypeError, ValueError):
+        base_history = []
+    if not isinstance(base_history, list):
+        base_history = []
+
+    if not state_json:
+        await _finish_chat_run(
+            store, run_id, user_id, status="failed", partial_output=prefix_text,
+            tool_events=tool_events, error="缺少可恢复的运行状态。",
+        )
+        yield {"type": "error", "message": "缺少可恢复的运行状态，请重新发送消息。"}
+        yield {"type": "done"}
+        return
+
+    user_config = store.get_all_memory(user_id=user_id)
+    provider = load_provider_config(user_config)
+    if not provider.is_configured:
+        await _finish_chat_run(
+            store, run_id, user_id, status="failed", partial_output=prefix_text,
+            state_json=state_json, tool_events=tool_events, error="模型服务尚未配置，无法继续。",
+        )
+        yield {"type": "error", "message": "模型服务尚未配置，无法继续。"}
+        yield {"type": "done"}
+        return
+
+    try:
+        from agents import RunState, Runner
+    except ImportError:
+        await _finish_chat_run(
+            store, run_id, user_id, status="failed", partial_output=prefix_text,
+            state_json=state_json, tool_events=tool_events, error="Agents SDK 不可用，无法继续。",
+        )
+        yield {"type": "error", "message": "Agents SDK 不可用，无法继续。"}
+        yield {"type": "done"}
+        return
+
+    guardrail = await _build_input_guardrail()
+    out_guardrail = await _build_output_guardrail()
+    run_config = _build_run_config(
+        provider,
+        input_guardrails=[guardrail],
+        output_guardrails=[out_guardrail],
+        workflow_name="momentum-chat-resume",
+    )
+    has_image = "image_url" in (state_json or "")
+    try:
+        openai_client = build_openai_client(provider)
+        agent = _build_agent(store, provider, openai_client, user_id=user_id)
+        state = await RunState.from_string(agent, state_json)
+        result = Runner.run_streamed(
+            agent, state, max_turns=30, hooks=_make_hooks(), run_config=run_config
+        )
+    except Exception as exc:
+        log.warning("Resuming streamed run failed: %s", exc)
+        message = _describe_stream_failure(exc, has_image=has_image, provider=provider)
+        await _finish_chat_run(
+            store, run_id, user_id, status="failed", partial_output=prefix_text,
+            state_json=state_json, tool_events=tool_events, error=message,
+        )
+        yield {"type": "error", "message": message}
+        yield {"type": "done"}
+        return
+
+    yield {
+        "type": "run",
+        "run_id": run_id,
+        "status": "resuming",
+        "resumed": True,
+        "partial_output": prefix_text,
+    }
+    async for event in _stream_configured_result(
+        result=result,
+        store=store,
+        user_id=user_id,
+        run_id=run_id,
+        base_history=base_history,
+        prefix_text=prefix_text,
+        initial_state_json=state_json,
+        existing_tool_events=tool_events,
+        control=control,
+        has_image=has_image,
+        provider=provider,
+    ):
+        yield event
 
 
 # 缓存 AsyncOpenAI 客户端，避免每次对话都重建连接池
@@ -1375,3 +1944,9 @@ def should_review(message: str) -> bool:
 def clear_conversation_history(user_id: str = DEFAULT_USER_ID, store=None) -> None:
     """清除用户的对话历史（传入 store 时连持久化历史一起清）。"""
     _clear_history(user_id, store)
+    clear_runs = getattr(store, "clear_chat_runs", None) if store is not None else None
+    if callable(clear_runs):
+        try:
+            clear_runs(user_id)
+        except Exception as exc:
+            log.warning("清除对话运行记录失败：%s", exc)

@@ -1,6 +1,62 @@
 let chatLog, chatInput;
 let onAfterChat = null;
 let activeStream = null;
+let mobileResumeDelegateBound = false;
+const ACTIVE_CHAT_RUN_KEY = "momentum_active_chat_run";
+
+function rememberActiveRun(runId) {
+  if (!runId || typeof localStorage === "undefined") return;
+  try {
+    localStorage.setItem(ACTIVE_CHAT_RUN_KEY, String(runId));
+  } catch {
+    // localStorage 不可用时仍可完成当前页面内的流式对话。
+  }
+}
+
+function forgetActiveRun() {
+  if (typeof localStorage === "undefined") return;
+  try {
+    localStorage.removeItem(ACTIVE_CHAT_RUN_KEY);
+  } catch {
+    // ignore
+  }
+}
+
+function storedActiveRun() {
+  if (typeof localStorage === "undefined") return null;
+  try {
+    const value = localStorage.getItem(ACTIVE_CHAT_RUN_KEY);
+    return value && value.trim() ? value.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+function syncMobileChatLog() {
+  if (typeof document === "undefined" || !chatLog) return;
+  const mobileLog = document.getElementById("mobileChatLog");
+  if (!mobileLog) return;
+  bindMobileResumeDelegate(mobileLog);
+  syncChatLog(mobileLog, chatLog);
+}
+
+function bindMobileResumeDelegate(mobileLog) {
+  if (mobileResumeDelegateBound || !mobileLog || typeof mobileLog.addEventListener !== "function") return;
+  mobileResumeDelegateBound = true;
+  mobileLog.addEventListener("click", (event) => {
+    const target = event.target;
+    const button = target && typeof target.closest === "function"
+      ? target.closest(".resume-chat-button")
+      : null;
+    if (!chatLog || !button || !button.dataset) return;
+    const runId = button.dataset.runId;
+    if (!runId) return;
+    const desktopButton = Array.from(chatLog.querySelectorAll(".resume-chat-button")).find(
+      (node) => node.dataset && node.dataset.runId === runId
+    );
+    if (desktopButton) desktopButton.click();
+  });
+}
 
 
 // 流式生成期间允许用户「停止」：中断 fetch，服务端会因客户端断开而结束这一轮
@@ -38,6 +94,7 @@ export function initChat(log, input) {
   chatLog = log;
   chatInput = input;
   if (typeof document !== "undefined") {
+    bindMobileResumeDelegate(document.getElementById("mobileChatLog"));
     const cancelButton = document.getElementById("chatCancelButton");
     if (cancelButton) {
       cancelButton.addEventListener("click", () => { cancelChat(); });
@@ -51,27 +108,231 @@ export function initChat(log, input) {
 // 回填持久化的对话历史：刷新页面后上下文仍然可见（历史由后端落库，重启也不丢）。
 export async function loadChatHistory() {
   if (!chatLog) return [];
+  let turns = [];
   // 当前会话已经有内容时不回填，避免与刚发出的消息重复。
-  if (chatLog.querySelector(".message")) return [];
-  // chat.js 走原生 fetch（不依赖 api.js），这里保持一致，并把 token 显式带上。
+  if (!chatLog.querySelector(".message")) {
+    // chat.js 走原生 fetch（不依赖 api.js），这里保持一致，并把 token 显式带上。
+    const token = typeof localStorage !== "undefined" ? localStorage.getItem("momentum_token") : null;
+    let payload;
+    try {
+      const response = await fetch("/api/chat/history", {
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
+      });
+      if (response.ok) {
+        payload = await response.json();
+      }
+    } catch {
+      payload = null;
+    }
+    turns = Array.isArray(payload?.turns) ? payload.turns : [];
+    for (const turn of turns) {
+      const role = turn?.role === "user" ? "user" : "assistant";
+      const text = typeof turn?.content === "string" ? turn.content : "";
+      if (text.trim()) addMessage(role, text);
+    }
+  }
+  await loadResumableChatRun();
+  return turns;
+}
+
+export async function loadResumableChatRun() {
+  if (!chatLog) return null;
+  const runId = storedActiveRun();
+  if (!runId) return null;
   const token = typeof localStorage !== "undefined" ? localStorage.getItem("momentum_token") : null;
-  let payload;
+  async function fetchRun() {
+    try {
+      const response = await fetch(`/api/chat/runs/${encodeURIComponent(runId)}`, {
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
+      });
+      if (!response.ok) {
+        if (response.status === 404) forgetActiveRun();
+        return null;
+      }
+      const payload = await response.json();
+      return payload?.run || null;
+    } catch {
+      return null;
+    }
+  }
+  let run = await fetchRun();
+  for (let attempt = 0; attempt < 12 && run; attempt += 1) {
+    if (run.status !== "running" && run.status !== "resuming") break;
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    run = await fetchRun();
+  }
+  if (!run || !run.resumable) {
+    if (run && run.status === "completed") {
+      forgetActiveRun();
+    }
+    return null;
+  }
+  renderResumableRun(run);
+  return run;
+}
+
+function renderResumableRun(run) {
+  if (!chatLog || !run || !run.id) return null;
+  if (Array.from(chatLog.querySelectorAll("[data-run-id]")).some(
+    (node) => node.dataset && node.dataset.runId === String(run.id)
+  )) {
+    return null;
+  }
+  const message = typeof run.message === "string" ? run.message : "";
+  if (message.trim()) addMessage("user", message);
+  const agentItem = document.createElement("div");
+  agentItem.className = "message agent resumable-run";
+  agentItem.dataset.runId = String(run.id);
+  const partial = typeof run.partial_output === "string" ? run.partial_output : "";
+  agentItem._chatFullText = partial;
+  agentItem.innerHTML = renderMarkdown(partial || "…");
+  const controls = document.createElement("div");
+  controls.className = "run-recovery-controls";
+  const note = document.createElement("div");
+  note.className = "run-status-note";
+  note.textContent = run.error ? `上次生成已中断：${run.error}` : "上次生成已中断";
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "resume-chat-button primary";
+  button.dataset.runId = String(run.id);
+  button.textContent = "继续生成";
+  button.addEventListener("click", () => {
+    void resumeChatRun(String(run.id), agentItem, controls, button, note);
+  });
+  controls.append(note, button);
+  chatLog.appendChild(agentItem);
+  chatLog.appendChild(controls);
+  chatLog.scrollTop = chatLog.scrollHeight;
+  syncMobileChatLog();
+  return agentItem;
+}
+
+async function resumeChatRun(runId, agentItem, controls, button, note) {
+  if (activeStream) return;
+  const token = typeof localStorage !== "undefined" ? localStorage.getItem("momentum_token") : null;
+  const authHeaders = token ? { Authorization: `Bearer ${token}` } : {};
+  button.disabled = true;
+  note.textContent = "正在恢复上次生成…";
+
+  let run;
   try {
-    const response = await fetch("/api/chat/history", {
+    const statusResponse = await fetch(`/api/chat/runs/${encodeURIComponent(runId)}`, {
+      headers: authHeaders,
+    });
+    if (statusResponse.status === 401) {
+      localStorage.removeItem("momentum_token");
+      window.location.href = "/login.html";
+      return;
+    }
+    const payload = await statusResponse.json();
+    if (!statusResponse.ok) {
+      note.textContent = payload?.error || "无法读取待恢复的运行。";
+      button.disabled = false;
+      return;
+    }
+    run = payload?.run;
+  } catch (err) {
+    note.textContent = `无法读取待恢复的运行：${err.message}`;
+    button.disabled = false;
+    return;
+  }
+
+  if (!run || !run.resumable) {
+    note.textContent = "这次运行已不可继续。";
+    button.hidden = true;
+    forgetActiveRun();
+    return;
+  }
+
+  const initialText = typeof run.partial_output === "string" ? run.partial_output : "";
+  agentItem._chatFullText = initialText;
+  agentItem.innerHTML = renderMarkdown(initialText || "…");
+  rememberActiveRun(runId);
+
+  const controller = beginStreaming();
+  try {
+    const headers = { "Content-Type": "application/json", ...authHeaders };
+    const response = await fetch(`/api/chat/runs/${encodeURIComponent(runId)}/resume`, {
+      method: "POST",
+      headers,
+      body: "{}",
+      signal: controller.signal,
+    });
+    if (response.status === 401) {
+      localStorage.removeItem("momentum_token");
+      window.location.href = "/login.html";
+      return;
+    }
+    if (!response.ok) {
+      const err = await response.json().catch(() => ({}));
+      note.textContent = err.error || "无法继续这次生成。";
+      button.disabled = false;
+      return;
+    }
+    const result = await handleStreamResponse(response, agentItem, initialText);
+    if (result.hadError) {
+      note.textContent = "继续生成时中断，可再次重试。";
+      button.hidden = false;
+      button.disabled = false;
+      button.textContent = "继续生成";
+    } else {
+      forgetActiveRun();
+      if (controls && controls.isConnected !== false) controls.remove();
+    }
+  } catch (err) {
+    if (err && err.name === "AbortError") {
+      const current = agentItem._chatFullText || "";
+      agentItem.textContent = `${current}（已停止生成）`;
+      note.textContent = "已停止生成，可继续。";
+      button.disabled = false;
+      button.textContent = "继续生成";
+    } else {
+      note.textContent = `继续生成失败：${err.message}`;
+      button.disabled = false;
+    }
+  } finally {
+    endStreaming();
+    syncMobileChatLog();
+    if (onAfterChat) await onAfterChat();
+  }
+}
+
+async function attachInlineRecovery(runId, agentItem) {
+  if (!runId || !chatLog || !agentItem) return;
+  const existing = Array.from(chatLog.querySelectorAll(".run-recovery-controls")).some(
+    (node) => node.dataset && node.dataset.runId === String(runId)
+  );
+  if (existing) return;
+  const token = typeof localStorage !== "undefined" ? localStorage.getItem("momentum_token") : null;
+  let run;
+  try {
+    const response = await fetch(`/api/chat/runs/${encodeURIComponent(runId)}`, {
       headers: token ? { Authorization: `Bearer ${token}` } : {},
     });
-    if (!response.ok) return [];
-    payload = await response.json();
+    if (!response.ok) return;
+    run = (await response.json())?.run;
   } catch {
-    return [];
+    return;
   }
-  const turns = Array.isArray(payload?.turns) ? payload.turns : [];
-  for (const turn of turns) {
-    const role = turn?.role === "user" ? "user" : "assistant";
-    const text = typeof turn?.content === "string" ? turn.content : "";
-    if (text.trim()) addMessage(role, text);
-  }
-  return turns;
+  if (!run || !run.resumable) return;
+  const controls = document.createElement("div");
+  controls.className = "run-recovery-controls";
+  controls.dataset.runId = String(runId);
+  const note = document.createElement("div");
+  note.className = "run-status-note";
+  note.textContent = run.error ? `上次生成已中断：${run.error}` : "上次生成已中断";
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "resume-chat-button primary";
+  button.dataset.runId = String(runId);
+  button.textContent = "继续生成";
+  button.addEventListener("click", () => {
+    void resumeChatRun(String(runId), agentItem, controls, button, note);
+  });
+  controls.append(note, button);
+  chatLog.appendChild(controls);
+  chatLog.scrollTop = chatLog.scrollHeight;
+  syncMobileChatLog();
 }
 
 // 桌面端与移动端聊天日志同步：只克隆已有 DOM 节点，绝不做 innerHTML 字符串拷贝。
@@ -282,12 +543,14 @@ export function createToolIndicator(toolName) {
   return indicator;
 }
 
-async function handleStreamResponse(response, agentItem) {
+async function handleStreamResponse(response, agentItem, initialText = "") {
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
-  let fullText = "";
+  let fullText = typeof initialText === "string" ? initialText : "";
+  let hadError = false;
   let toolIndicator = null;
+  agentItem._chatFullText = fullText;
 
   // 检查是否移动端
   const isMobile = window.getComputedStyle(document.querySelector(".coach")).display === "none";
@@ -312,7 +575,12 @@ async function handleStreamResponse(response, agentItem) {
         try {
           const event = JSON.parse(line.slice(6));
 
-          if (event.type === "tool_start") {
+          if (event.type === "run") {
+            if (event.run_id) {
+              rememberActiveRun(event.run_id);
+              agentItem.dataset.runId = String(event.run_id);
+            }
+          } else if (event.type === "tool_start") {
             if (toolIndicator) toolIndicator.remove();
             toolIndicator = createToolIndicator(event.name);
             agentItem.appendChild(toolIndicator);
@@ -325,6 +593,7 @@ async function handleStreamResponse(response, agentItem) {
             }
           } else if (event.type === "chunk") {
             fullText += event.text;
+            agentItem._chatFullText = fullText;
             if (toolIndicator) {
               toolIndicator.remove();
               toolIndicator = null;
@@ -333,7 +602,9 @@ async function handleStreamResponse(response, agentItem) {
             chatLog.scrollTop = chatLog.scrollHeight;
             syncMobile();
           } else if (event.type === "error") {
+            hadError = true;
             fullText = event.message || "出错了";
+            agentItem._chatFullText = "";
             agentItem.innerHTML = renderMarkdown(fullText);
             syncMobile();
           } else if (event.type === "done") {
@@ -344,6 +615,7 @@ async function handleStreamResponse(response, agentItem) {
             if (!fullText) {
               agentItem.innerHTML = renderMarkdown("…");
             }
+            if (!hadError) forgetActiveRun();
             syncMobile();
           }
         } catch {
@@ -352,6 +624,7 @@ async function handleStreamResponse(response, agentItem) {
       }
     }
   }
+  return { hadError, fullText };
 }
 
 export async function sendChat(event) {
@@ -387,10 +660,15 @@ export async function sendChat(event) {
       return;
     }
 
-    await handleStreamResponse(response, agentItem);
+    const result = await handleStreamResponse(response, agentItem);
+    if (result.hadError) {
+      await attachInlineRecovery(agentItem.dataset.runId || storedActiveRun(), agentItem);
+    }
   } catch (err) {
     if (err && err.name === "AbortError") {
-      const current = agentItem.textContent === "…" ? "" : agentItem.textContent;
+      const current = typeof agentItem._chatFullText === "string"
+        ? agentItem._chatFullText
+        : (agentItem.textContent === "…" ? "" : agentItem.textContent);
       agentItem.textContent = `${current}（已停止生成）`;
     } else {
       agentItem.textContent = `连接失败：${err.message}`;
@@ -445,10 +723,15 @@ export async function sendToAgent(message) {
       return;
     }
 
-    await handleStreamResponse(response, agentItem);
+    const result = await handleStreamResponse(response, agentItem);
+    if (result.hadError) {
+      await attachInlineRecovery(agentItem.dataset.runId || storedActiveRun(), agentItem);
+    }
   } catch (err) {
     if (err && err.name === "AbortError") {
-      const current = agentItem.textContent === "…" ? "" : agentItem.textContent;
+      const current = typeof agentItem._chatFullText === "string"
+        ? agentItem._chatFullText
+        : (agentItem.textContent === "…" ? "" : agentItem.textContent);
       agentItem.textContent = `${current}（已停止生成）`;
     } else {
       agentItem.textContent = `连接失败：${err.message}`;

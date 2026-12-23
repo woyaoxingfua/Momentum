@@ -287,6 +287,29 @@ class MomentumHandler(BaseHTTPRequestHandler):
             return parts[4]
         return None
 
+    @staticmethod
+    def _chat_run_id_route(path: str):
+        parts = path.split("/")
+        if (
+            len(parts) == 5
+            and parts[:4] == ["", "api", "chat", "runs"]
+            and parts[4]
+        ):
+            return parts[4]
+        return None
+
+    @staticmethod
+    def _chat_run_resume_route(path: str):
+        parts = path.split("/")
+        if (
+            len(parts) == 6
+            and parts[:4] == ["", "api", "chat", "runs"]
+            and parts[4]
+            and parts[5] == "resume"
+        ):
+            return parts[4]
+        return None
+
     def do_GET(self):
         t0 = time.time()
         parsed = urlparse(self.path)
@@ -328,6 +351,10 @@ class MomentumHandler(BaseHTTPRequestHandler):
                     self._handlers.handle_provider(self, user_id)
                 elif path == "/api/tasks/frequent":
                     self._handlers.handle_frequent_tasks(self, path, user_id)
+                elif self._chat_run_id_route(path) is not None:
+                    self._handlers.handle_get_chat_run(
+                        self, self._chat_run_id_route(path), user_id
+                    )
                 elif path in self.GET_EXACT_ROUTES:
                     self.GET_EXACT_ROUTES[path](self, user_id)
                 else:
@@ -371,6 +398,10 @@ class MomentumHandler(BaseHTTPRequestHandler):
 
                 if path in self.POST_EXACT_ROUTES:
                     self.POST_EXACT_ROUTES[path](self, user_id)
+                elif self._chat_run_resume_route(path) is not None:
+                    self._handlers.handle_resume_chat_run(
+                        self, self._chat_run_resume_route(path), user_id
+                    )
                 else:
                     action = self._task_action_route(path)
                     if action is not None and action in self.POST_PREFIX_ROUTES:

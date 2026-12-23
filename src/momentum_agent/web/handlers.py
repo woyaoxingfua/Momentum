@@ -501,16 +501,7 @@ def handle_chat(handler: MomentumHandler, user_id: str) -> None:
     handler.send_json({"message": response})
 
 
-def handle_chat_stream(handler: MomentumHandler, user_id: str) -> None:
-    from ..agent_app import run_agent_message_stream
-    from ..logger import get_logger
-    log = get_logger("web")
-    payload = handler.read_json()
-    message = str(payload.get("message", "")).strip()
-    if not message:
-        handler.send_json({"error": "消息不能为空。"}, HTTPStatus.BAD_REQUEST)
-        return
-    log.info("chat_stream start: user=%r msg=%r", user_id, message[:80])
+def _start_chat_sse_response(handler: MomentumHandler) -> None:
     handler.send_response(HTTPStatus.OK)
     handler.send_header("Content-Type", "text/event-stream; charset=utf-8")
     handler.send_header("Cache-Control", "no-cache")
@@ -519,21 +510,133 @@ def handle_chat_stream(handler: MomentumHandler, user_id: str) -> None:
     handler.end_headers()
     handler.close_connection = True  # 确保流结束后关闭连接
 
-    async def _stream():
-        try:
-            async for event in run_agent_message_stream(handler.database_url, message, user_id=user_id):
-                # event 是 dict，直接序列化为 SSE
-                data = json.dumps(event, ensure_ascii=False)
+
+async def _stream_chat_sse(handler: MomentumHandler, event_source, *, control, log, user_id: str) -> None:
+    try:
+        async for event in event_source:
+            if control.disconnected:
+                continue
+            data = json.dumps(event, ensure_ascii=False)
+            try:
                 handler.wfile.write(f"data: {data}\n\n".encode("utf-8"))
                 handler.wfile.flush()
-            log.info("chat_stream done: user=%r", user_id)
-        except Exception as exc:
-            log.error("stream error: %s", exc, exc_info=True)
-            error_data = json.dumps({"type": "error", "message": str(exc)}, ensure_ascii=False)
-            handler.wfile.write(f"data: {error_data}\n\n".encode("utf-8"))
-            handler.wfile.flush()
+            except OSError as exc:
+                control.disconnected = True
+                log.info("chat_stream client disconnected: user=%r reason=%s", user_id, type(exc).__name__)
+        log.info("chat_stream done: user=%r", user_id)
+    except Exception as exc:
+        log.error("stream error: %s", exc, exc_info=True)
+        if not control.disconnected:
+            try:
+                error_data = json.dumps({"type": "error", "message": str(exc)}, ensure_ascii=False)
+                handler.wfile.write(f"data: {error_data}\n\n".encode("utf-8"))
+                handler.wfile.flush()
+            except OSError:
+                control.disconnected = True
 
-    asyncio.run(_stream())
+
+def handle_chat_stream(handler: MomentumHandler, user_id: str) -> None:
+    from ..agent_app import ChatRunControl, run_agent_message_stream
+    from ..logger import get_logger
+    log = get_logger("web")
+    payload = handler.read_json()
+    message = str(payload.get("message", "")).strip()
+    if not message:
+        handler.send_json({"error": "消息不能为空。"}, HTTPStatus.BAD_REQUEST)
+        return
+    log.info("chat_stream start: user=%r msg=%r", user_id, message[:80])
+    _start_chat_sse_response(handler)
+    control = ChatRunControl()
+    source = run_agent_message_stream(
+        handler.database_url, message, user_id=user_id, control=control
+    )
+    asyncio.run(_stream_chat_sse(handler, source, control=control, log=log, user_id=user_id))
+
+
+def _public_chat_run(run: dict) -> dict:
+    try:
+        tool_events = json.loads(run.get("tool_events_json") or "[]")
+    except (TypeError, ValueError):
+        tool_events = []
+    if not isinstance(tool_events, list):
+        tool_events = []
+    output = str(run.get("partial_output") or "")
+    status = str(run.get("status") or "")
+    resumable = bool(run.get("state_json")) and status in ("interrupted", "failed")
+    return {
+        "id": run.get("id"),
+        "status": status,
+        "message": run.get("message") or "",
+        "partial_output": output,
+        "output": output,
+        "resumable": resumable,
+        "tool_events": tool_events,
+        "error": run.get("error"),
+        "created_at": run.get("created_at"),
+        "updated_at": run.get("updated_at"),
+        "completed_at": run.get("completed_at"),
+    }
+
+
+def handle_get_chat_run(handler: MomentumHandler, run_id: str, user_id: str) -> None:
+    run = handler.store.get_chat_run(run_id, user_id=user_id)
+    if run is None:
+        handler.send_json({"error": "没有找到该对话运行。"}, HTTPStatus.NOT_FOUND)
+        return
+    handler.send_json({"run": _public_chat_run(run)})
+
+
+def handle_resume_chat_run(handler: MomentumHandler, run_id: str, user_id: str) -> None:
+    from ..agent_app import ChatRunControl, run_agent_message_stream_resume
+    from ..logger import get_logger
+
+    log = get_logger("web")
+    handler.read_json()
+    run = handler.store.get_chat_run(run_id, user_id=user_id)
+    if run is None:
+        handler.send_json({"error": "没有找到该对话运行。"}, HTTPStatus.NOT_FOUND)
+        return
+    status = str(run.get("status") or "")
+    if status == "completed":
+        handler.send_json({"error": "该对话已完成，无需继续。"}, HTTPStatus.CONFLICT)
+        return
+    if status in ("running", "resuming"):
+        handler.send_json({"error": "该对话正在生成中，请稍后再试。"}, HTTPStatus.CONFLICT)
+        return
+    if status not in ("interrupted", "failed") or not run.get("state_json"):
+        handler.send_json({"error": "当前没有可继续的运行状态。"}, HTTPStatus.CONFLICT)
+        return
+    claimed = handler.store.claim_chat_run_for_resume(run_id, user_id=user_id)
+    if claimed is None:
+        handler.send_json({"error": "该对话正在恢复，请勿重复请求。"}, HTTPStatus.CONFLICT)
+        return
+    log.info("chat_stream resume: user=%r run=%r", user_id, run_id)
+    try:
+        _start_chat_sse_response(handler)
+        control = ChatRunControl()
+        source = run_agent_message_stream_resume(
+            handler.database_url,
+            run_id,
+            user_id=user_id,
+            control=control,
+            already_claimed=True,
+        )
+        asyncio.run(_stream_chat_sse(handler, source, control=control, log=log, user_id=user_id))
+    finally:
+        current = handler.store.get_chat_run(run_id, user_id=user_id)
+        if current is not None and current.get("status") == "resuming":
+            try:
+                handler.store.finish_chat_run(
+                    run_id,
+                    user_id,
+                    status="interrupted",
+                    partial_output=str(current.get("partial_output") or ""),
+                    state_json=current.get("state_json"),
+                    tool_events_json=current.get("tool_events_json"),
+                    error="恢复未完成，可重试。",
+                )
+            except Exception as exc:
+                log.warning("释放未完成的恢复占用失败：%s", exc)
 
 
 # ── 建议 & 复盘 ──────────────────────────────────────────────────

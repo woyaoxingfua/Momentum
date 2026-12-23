@@ -132,6 +132,24 @@ CREATE TABLE IF NOT EXISTS pending_approvals (
 CREATE UNIQUE INDEX IF NOT EXISTS idx_pending_approvals_dedupe
 ON pending_approvals(user_id, dedupe_key)
 WHERE dedupe_key IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS chat_runs (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    message TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'running',
+    state_json TEXT,
+    base_history_json TEXT NOT NULL,
+    partial_output TEXT NOT NULL DEFAULT '',
+    tool_events_json TEXT NOT NULL DEFAULT '[]',
+    error TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    completed_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_chat_runs_user_created
+ON chat_runs(user_id, created_at);
 """
 
 DEFAULT_USER = "default"
@@ -163,6 +181,23 @@ def pending_dedupe_key(tool: str, arguments_json: str) -> str:
         [tool, arguments_json], ensure_ascii=False, separators=(",", ":")
     ).encode("utf-8")
     return hashlib.sha256(payload).hexdigest()
+
+
+def chat_run_row_to_dict(row: Any) -> dict:
+    return {
+        "id": row["id"],
+        "user_id": row["user_id"],
+        "message": row["message"],
+        "status": row["status"],
+        "state_json": row["state_json"],
+        "base_history_json": row["base_history_json"],
+        "partial_output": row["partial_output"],
+        "tool_events_json": row["tool_events_json"],
+        "error": row["error"],
+        "created_at": row["created_at"],
+        "updated_at": row["updated_at"],
+        "completed_at": row["completed_at"],
+    }
 
 
 class SQLiteTaskStore:
@@ -1499,6 +1534,137 @@ class SQLiteTaskStore:
                 (value, now, user_id, key, expected_old),
             )
             return cursor.rowcount == 1
+
+    # ── chat runs ──────────────────────────────────────────────────
+
+    def create_chat_run(
+        self,
+        run_id: str,
+        user_id: str,
+        message: str,
+        base_history: list,
+        *,
+        state_json: str | None = None,
+    ) -> dict:
+        now = encode_dt(utcnow())
+        with self._connect() as conn:
+            conn.execute(
+                "INSERT INTO chat_runs "
+                "(id, user_id, message, status, state_json, base_history_json, "
+                "partial_output, tool_events_json, error, created_at, updated_at, completed_at) "
+                "VALUES (?, ?, ?, 'running', ?, ?, '', '[]', NULL, ?, ?, NULL)",
+                (
+                    run_id,
+                    user_id,
+                    message,
+                    state_json,
+                    json.dumps(base_history, ensure_ascii=False, default=str),
+                    now,
+                    now,
+                ),
+            )
+        return self.get_chat_run(run_id, user_id=user_id) or {}
+
+    def get_chat_run(self, run_id: str, user_id: str = DEFAULT_USER) -> dict | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM chat_runs WHERE id = ? AND user_id = ?",
+                (run_id, user_id),
+            ).fetchone()
+        return chat_run_row_to_dict(row) if row is not None else None
+
+    def checkpoint_chat_run(
+        self,
+        run_id: str,
+        user_id: str,
+        *,
+        state_json: str | None,
+        partial_output: str,
+        tool_events_json: str,
+    ) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE chat_runs SET state_json = ?, partial_output = ?, "
+                "tool_events_json = ?, updated_at = ? "
+                "WHERE id = ? AND user_id = ? AND status IN ('running', 'resuming')",
+                (
+                    state_json,
+                    partial_output,
+                    tool_events_json,
+                    encode_dt(utcnow()),
+                    run_id,
+                    user_id,
+                ),
+            )
+
+    def finish_chat_run(
+        self,
+        run_id: str,
+        user_id: str,
+        *,
+        status: str,
+        partial_output: str,
+        state_json: str | None = None,
+        tool_events_json: str | None = None,
+        error: str | None = None,
+        clear_state: bool = False,
+    ) -> None:
+        now = encode_dt(utcnow())
+        updates = ["status = ?", "partial_output = ?", "updated_at = ?", "error = ?"]
+        params: list[Any] = [status, partial_output, now, error]
+        if state_json is not None:
+            updates.append("state_json = ?")
+            params.append(state_json)
+        if clear_state:
+            updates.append("state_json = NULL")
+        if tool_events_json is not None:
+            updates.append("tool_events_json = ?")
+            params.append(tool_events_json)
+        if status == "completed":
+            updates.append("completed_at = ?")
+            params.append(now)
+        params.extend([run_id, user_id])
+        with self._connect() as conn:
+            conn.execute(
+                f"UPDATE chat_runs SET {', '.join(updates)} WHERE id = ? AND user_id = ?",
+                params,
+            )
+
+    def claim_chat_run_for_resume(self, run_id: str, user_id: str = DEFAULT_USER) -> dict | None:
+        now = encode_dt(utcnow())
+        with self._connect() as conn:
+            cursor = conn.execute(
+                "UPDATE chat_runs SET status = 'resuming', updated_at = ? "
+                "WHERE id = ? AND user_id = ? AND status IN ('interrupted', 'failed')",
+                (now, run_id, user_id),
+            )
+            if cursor.rowcount != 1:
+                return None
+            row = conn.execute(
+                "SELECT * FROM chat_runs WHERE id = ? AND user_id = ?",
+                (run_id, user_id),
+            ).fetchone()
+            return chat_run_row_to_dict(row) if row is not None else None
+
+    def clear_chat_runs(self, user_id: str = DEFAULT_USER) -> None:
+        with self._connect() as conn:
+            conn.execute("DELETE FROM chat_runs WHERE user_id = ?", (user_id,))
+
+    def supersede_chat_runs(self, user_id: str, keep_run_id: str | None = None) -> None:
+        now = encode_dt(utcnow())
+        with self._connect() as conn:
+            if keep_run_id is None:
+                conn.execute(
+                    "UPDATE chat_runs SET status = 'superseded', state_json = NULL, updated_at = ? "
+                    "WHERE user_id = ? AND status IN ('interrupted', 'failed')",
+                    (now, user_id),
+                )
+            else:
+                conn.execute(
+                    "UPDATE chat_runs SET status = 'superseded', state_json = NULL, updated_at = ? "
+                    "WHERE user_id = ? AND id != ? AND status IN ('interrupted', 'failed')",
+                    (now, user_id, keep_run_id),
+                )
 
     # ── approvals ─────────────────────────────────────────────────
 

@@ -292,6 +292,20 @@ curl -X POST http://127.0.0.1:8765/api/tasks/42/done \
 或同一数据库上有多个 worker 时，上下文都不会丢**；`POST /api/chat/clear` 会同时清掉内存与存储。
 历史按 `MAX_HISTORY_ITEMS` 截断，避免无限增长。
 
+### 中断后的 RunState 与继续生成
+
+流式对话在 `chat_runs` 表保存服务端运行状态：已完成的工具调用、部分输出、可用恢复的 `RunState`
+检查点与最终状态。`POST /api/chat/stream` 会先发送 `{"type":"run","run_id":"..."}` 事件；停止生成或
+关闭页面后，运行进入 `interrupted`，可通过以下接口查询并继续：
+
+```text
+GET  /api/chat/runs/{run_id}
+POST /api/chat/runs/{run_id}/resume   # SSE，仅 interrupted / failed 且带检查点时允许
+```
+
+恢复会在同一 RunState 上继续，不会重复执行已经落库的工具副作用；并发恢复通过原子状态领取保证
+只有一次继续请求成功。界面刷新后会从本地记录恢复运行编号并显示「继续生成」入口。
+
 ### 破坏性操作审批（tool approval）
 
 高风险且不可逆的操作默认走审批，而不是模型说做就做：
@@ -323,7 +337,7 @@ export MOMENTUM_APPROVAL_REQUIRED_TOOLS="none"                            # 关�
 | job | 内容 |
 |---|---|
 | `test` | Python 3.11 / 3.12 矩阵：单元与接口测试 + 前端 `node --test` |
-| `browser` | 真实 Chromium 的 8 条回归：专注恢复、附件与常完成、专注计时 UI（暂停不计时）、顺延只发一次、到期通知、对话历史回填、审批面板、Service Worker 升级 |
+| `browser` | 真实 Chromium 的 10 条回归：专注恢复、附件与常完成、专注计时 UI（暂停不计时）、顺延只发一次、停止/继续生成、到期通知、对话历史回填、审批面板、Service Worker 升级 |
 | `mysql-integration` | 用真实 MySQL 8.4 跑**整套** pytest（含 SQLite/MySQL 双后端参数化的存储、专注、洞察、常完成、顺延套件） |
 | `deploy` | 前置 job 通过后 SSH 到服务器 `git pull` + `pip install` + 重启，并做**真实健康检查**（不健康即 exit 1） |
 
